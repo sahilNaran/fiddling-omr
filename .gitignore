@@ -1,0 +1,5 @@
+# Generated or downloaded by tools/, never committed
+testdata/
+results/
+results-*.log
+__pycache__/

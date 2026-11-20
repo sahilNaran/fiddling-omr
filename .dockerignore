@@ -1,0 +1,8 @@
+testdata/
+results/
+results-*.log
+tools/
+__pycache__/
+*.pyc
+.venv/
+.gitignore

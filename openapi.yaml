@@ -1,0 +1,283 @@
+openapi: 3.1.0
+info:
+  title: Fiddling sheet reader
+  version: 1.0.0
+  summary: Turns photos of printed sheet music into MusicXML.
+  description: |
+    Submit the photographed pages of one piece as a job, poll the job until it's done,
+    then fetch one MusicXML document for the whole piece, pages in the order sent.
+
+    Recognition runs one job at a time and takes roughly 20 to 40 seconds a page, so a
+    job may wait in a queue first. Poll every 2 seconds or so (the Retry-After header
+    says how long to wait). Delete the job once you have the score.
+
+    Privacy: page images are deleted as soon as recognition finishes, whether it
+    worked or not. Finished jobs, and their scores, are deleted when they expire
+    (expires_at, 10 minutes after finishing by default) or when you delete them.
+    Jobs live in the memory of a single server process, so a restart loses them: treat
+    job_not_found as "send the pages again".
+
+    The service is licensed under the AGPL-3.0 because it runs homr. GET /source says
+    where its source is.
+  license:
+    name: AGPL-3.0-or-later
+    identifier: AGPL-3.0-or-later
+
+servers:
+  - url: http://localhost:8080
+    description: Local Docker container
+
+security:
+  - bearer: []
+
+paths:
+  /v1/jobs:
+    post:
+      operationId: createJob
+      summary: Submit the pages of one piece
+      description: |
+        Send 1 to max_pages images (JPEG or PNG) as multipart/form-data, each in a
+        field named `pages`, in page order. The job is queued at once and the
+        response comes straight back; it doesn't wait for recognition.
+
+        Check sizes against GET /health's limits before sending. A body whose declared
+        length is over the total limit gets 413 `request_too_large` at once, and the
+        connection is closed without reading the rest, so a client still sending may
+        see the connection drop instead of the 413.
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [pages]
+              properties:
+                pages:
+                  type: array
+                  minItems: 1
+                  maxItems: 10
+                  items:
+                    type: string
+                    format: binary
+                    contentMediaType: image/jpeg
+                  description: JPEG or PNG, at most 20 MB and 60 megapixels each.
+            encoding:
+              pages:
+                contentType: image/jpeg, image/png
+      responses:
+        "202":
+          description: Queued.
+          headers:
+            Location:
+              description: The job's URL.
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Job" }
+        "400":
+          description: "`no_pages` or `bad_upload`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401": { $ref: "#/components/responses/Unauthorised" }
+        "413":
+          description: "`too_many_pages`, `page_too_large`, `image_too_large` (pixels), or `request_too_large`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "415":
+          description: "`unsupported_image` (not a JPEG or PNG, or can't be opened) or `expected_multipart`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "422":
+          description: "`image_too_small`: under 300 pixels on its short side."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "503":
+          description: "`queue_full`: too many jobs waiting. Try again in a minute."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+
+  /v1/jobs/{jobId}:
+    parameters:
+      - $ref: "#/components/parameters/JobId"
+    get:
+      operationId: getJob
+      summary: Poll a job
+      responses:
+        "200":
+          description: The job. While it's queued or running, Retry-After says when to ask again.
+          headers:
+            Retry-After:
+              description: Seconds to wait before polling again. Only while queued or running.
+              schema: { type: integer }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Job" }
+        "401": { $ref: "#/components/responses/Unauthorised" }
+        "404": { $ref: "#/components/responses/JobNotFound" }
+    delete:
+      operationId: deleteJob
+      summary: Delete a job and everything it holds
+      description: |
+        Deletes the job, its images if they're still there, and its score. A job that's
+        running finishes in the background, and its result is thrown away.
+      responses:
+        "204": { description: Deleted. }
+        "401": { $ref: "#/components/responses/Unauthorised" }
+        "404": { $ref: "#/components/responses/JobNotFound" }
+
+  /v1/jobs/{jobId}/musicxml:
+    parameters:
+      - $ref: "#/components/parameters/JobId"
+    get:
+      operationId: getJobMusicXML
+      summary: Fetch the score of a finished job
+      responses:
+        "200":
+          description: One uncompressed MusicXML (score-partwise) document for the whole piece.
+          content:
+            application/vnd.recordare.musicxml+xml:
+              schema: { type: string }
+        "401": { $ref: "#/components/responses/Unauthorised" }
+        "404": { $ref: "#/components/responses/JobNotFound" }
+        "409":
+          description: "`not_ready` while queued or running, `job_failed` if it failed."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+
+  /health:
+    get:
+      operationId: health
+      summary: Whether the service is up and its engine loaded
+      security: []
+      responses:
+        "200":
+          description: Always 200 while the process runs. status is `starting` until the engine has loaded.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Health" }
+
+  /source:
+    get:
+      operationId: source
+      summary: Where to get this service's source, as the AGPL requires
+      security: []
+      responses:
+        "200":
+          description: The licence and a link to the source.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [licence, reason, source]
+                properties:
+                  licence: { type: string, example: AGPL-3.0-or-later }
+                  reason: { type: string }
+                  source: { type: [string, "null"], format: uri }
+
+components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+      description: |
+        The token set in OMR_TOKEN on the server. When OMR_TOKEN is unset (local
+        development) no token is needed.
+
+  parameters:
+    JobId:
+      name: jobId
+      in: path
+      required: true
+      schema: { type: string, pattern: "^[A-Za-z0-9_-]{22}$" }
+
+  responses:
+    Unauthorised:
+      description: "`unauthorised`: the bearer token is missing or wrong."
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    JobNotFound:
+      description: "`job_not_found`: never existed, deleted, expired, or lost in a restart."
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+
+  schemas:
+    Job:
+      type: object
+      required: [id, status, pages, queue_position, created_at, started_at, finished_at,
+                 expires_at, page_seconds, error, musicxml_url, engine]
+      properties:
+        id: { type: string, description: Unguessable; treat it as a secret. }
+        status:
+          type: string
+          enum: [queued, running, done, failed]
+        pages: { type: integer, minimum: 1 }
+        queue_position:
+          type: [integer, "null"]
+          minimum: 1
+          description: 1 means next in line. Null unless queued.
+        created_at: { type: string, format: date-time }
+        started_at: { type: [string, "null"], format: date-time }
+        finished_at: { type: [string, "null"], format: date-time }
+        expires_at:
+          type: [string, "null"]
+          format: date-time
+          description: When a finished job and its score are deleted. Null until finished.
+        page_seconds:
+          type: [array, "null"]
+          items: { type: number }
+          description: Recognition time for each page. Null until done.
+        error:
+          oneOf:
+            - type: "null"
+            - $ref: "#/components/schemas/ErrorBody"
+          description: |
+            Set when status is failed. Codes: `unreadable` (no staves found; the
+            message names the page), `timeout`, `engine_crashed`, `engine_error`.
+        musicxml_url:
+          type: [string, "null"]
+          description: Path of the score, relative to the server. Set only when done.
+        engine:
+          type: object
+          required: [name, version]
+          properties:
+            name: { type: string, example: homr }
+            version: { type: string, example: 0.7.1 }
+      example:
+        id: kGn7-twS7hYcOtbFK7LfJw
+        status: done
+        pages: 1
+        queue_position: null
+        created_at: "2026-11-19T18:28:06Z"
+        started_at: "2026-11-19T18:28:06Z"
+        finished_at: "2026-11-19T18:28:30Z"
+        expires_at: "2026-11-19T18:38:30Z"
+        page_seconds: [24.1]
+        error: null
+        musicxml_url: /v1/jobs/kGn7-twS7hYcOtbFK7LfJw/musicxml
+        engine: { name: homr, version: 0.7.1 }
+
+    ErrorBody:
+      type: object
+      required: [code, message]
+      properties:
+        code: { type: string, description: Stable and machine-readable. }
+        message: { type: string, description: A plain-English sentence fit to show the user. }
+
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error: { $ref: "#/components/schemas/ErrorBody" }
+      example:
+        error: { code: too_many_pages, message: "A job takes at most 10 pages, not 12." }
+
+    Health:
+      type: object
+      required: [status, engine, waiting_jobs, running, limits]
+      properties:
+        status: { type: string, enum: [ok, starting] }
+        engine:
+          type: object
+          properties:
+            name: { type: string }
+            version: { type: string }
+        waiting_jobs: { type: integer }
+        running: { type: boolean }
+        limits:
+          type: object
+          properties:
+            max_pages: { type: integer }
+            max_page_bytes: { type: integer }
+            max_pixels: { type: integer }
