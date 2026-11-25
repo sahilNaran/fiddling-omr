@@ -88,7 +88,7 @@ paths:
           description: "`image_too_small`: under 300 pixels on its short side."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "503":
-          description: "`queue_full`: too many jobs waiting. Try again in a minute."
+          description: "`queue_full`: too many jobs waiting, try again in a minute. Or `daily_limit`: the service has read as many pages as it takes in 24 hours."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
 
   /v1/jobs/{jobId}:

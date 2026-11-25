@@ -18,11 +18,17 @@ swap_size_mb = 2048
 
 [env]
   OMR_JOB_TTL_SECONDS = "600"
-  # The service exits by itself after 10 minutes with no requests and no jobs left,
+  # The service exits by itself after 90 seconds with no requests and no jobs left,
   # and Fly starts it again on the next request. This replaces Fly's own autostop,
   # which looks only at traffic and could stop the machine in the middle of a job
-  # while the phone app is in the background and not polling.
-  OMR_IDLE_EXIT_SECONDS = "600"
+  # while the phone app is in the background and not polling. A job that is queued,
+  # running, or waiting to be fetched keeps the service up, so a short wait loses
+  # nothing. The idle time is most of what a lone scan costs: at ten minutes a scan
+  # cost about 7 US cents, and at 90 seconds about 1.5.
+  OMR_IDLE_EXIT_SECONDS = "90"
+  # A ceiling on pages read in any 24 hours, which bounds what misuse of the shared
+  # token can cost. About an hour and a half of reading. Raise it as real use grows.
+  OMR_MAX_PAGES_PER_DAY = "150"
   OMR_SOURCE_URL = "https://github.com/sahilNaran/fiddling-omr"
 
 [http_service]

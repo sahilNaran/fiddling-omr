@@ -45,6 +45,7 @@ MAX_PIXELS = _env_int("OMR_MAX_PIXELS", 60_000_000)
 MAX_SIDE = _env_int("OMR_MAX_SIDE", 4032)
 JOB_TTL = _env_int("OMR_JOB_TTL_SECONDS", 600)
 MAX_WAITING = _env_int("OMR_MAX_WAITING_JOBS", 20)
+MAX_PAGES_PER_DAY = _env_int("OMR_MAX_PAGES_PER_DAY", 0)
 PAGE_TIMEOUT = _env_int("OMR_PAGE_TIMEOUT_SECONDS", 300)
 IDLE_EXIT = _env_int("OMR_IDLE_EXIT_SECONDS", 0)
 JOBS_PER_PROCESS = _env_int("OMR_JOBS_PER_PROCESS", 50)
@@ -83,6 +84,10 @@ class Job:
 
 jobs: dict[str, Job] = {}
 queue: asyncio.Queue[str] = asyncio.Queue()
+# When each accepted job arrived and how many pages it had, for the last 24 hours. Kept in
+# memory like the jobs, so it starts again whenever the service does. That is enough for its
+# purpose: heavy use keeps the service running, and it is heavy use the ceiling bounds.
+accepted: list[tuple[float, int]] = []
 worker = Worker(max_side=MAX_SIDE, max_jobs_per_process=JOBS_PER_PROCESS)
 last_request = time.monotonic()
 
@@ -112,6 +117,12 @@ def _job_json(job: Job) -> dict:
         "musicxml_url": f"/v1/jobs/{job.id}/musicxml" if job.status == "done" else None,
         "engine": {"name": worker.engine_name, "version": worker.engine_version},
     }
+
+
+def _pages_today(now: float) -> int:
+    """Pages accepted in the last 24 hours. Forgets anything older."""
+    accepted[:] = [(t, n) for t, n in accepted if now - t < 24 * 3600]
+    return sum(n for _, n in accepted)
 
 
 def _discard_files(job: Job) -> None:
@@ -327,6 +338,10 @@ async def create_job(request: Request, response: Response) -> dict:
                 raise ApiError(
                     413, "too_many_pages", f"A job takes at most {MAX_PAGES} pages, not {len(files)}."
                 )
+            if MAX_PAGES_PER_DAY and _pages_today(time.time()) + len(files) > MAX_PAGES_PER_DAY:
+                raise ApiError(
+                    503, "daily_limit", "The sheet reader has read all it can for today. Try again tomorrow."
+                )
             workdir.mkdir(mode=0o700)
             uploads = []
             for number, upload in enumerate(files, start=1):
@@ -360,6 +375,7 @@ async def create_job(request: Request, response: Response) -> dict:
 
     job = Job(id=job_id, pages=len(uploads), workdir=workdir, uploads=uploads)
     jobs[job_id] = job
+    accepted.append((job.created_at, job.pages))
     queue.put_nowait(job_id)
     log.info("job %s queued with %d page(s)", job.short_id, job.pages)
     response.headers["Location"] = f"/v1/jobs/{job_id}"

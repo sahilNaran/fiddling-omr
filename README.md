@@ -48,6 +48,7 @@ Add `-H "Authorization: Bearer $OMR_TOKEN"` when a token is set. Errors are JSON
 | `OMR_MAX_SIDE` | 4032 | Downscale pages whose long side is larger. A 12 MP photo is untouched; a 48 MP one is halved, which took it from 31 to 45 s down to 23 s and peak memory from 2.9 to 2.2 GB, with the same notes read. 0 keeps every page as sent. |
 | `OMR_JOB_TTL_SECONDS` | 600 | How long a finished job and its score are kept. |
 | `OMR_MAX_WAITING_JOBS` | 20 | Queue length before new jobs get `queue_full`. |
+| `OMR_MAX_PAGES_PER_DAY` | 0 | Pages accepted in any 24 hours before new jobs get `daily_limit`. 0 means no ceiling. Counted in memory, so it starts again when the service does. |
 | `OMR_PAGE_TIMEOUT_SECONDS` | 300 | A job gets this much per page before it's stopped. With 2 CPUs a full page can pass 120 s. |
 | `OMR_IDLE_EXIT_SECONDS` | 0 | Exit after this long with no requests and no jobs (for scale to zero). 0 never exits. |
 | `OMR_TITLE_DETECTION` | 1 | Read the title off the page (about 3 s a page). |
