@@ -80,6 +80,15 @@ sets `ORT_DISABLE_TELEMETRY=1` to stop it.
 
 ## Checking it
 
+The unit tests need only the pinned packages: no Docker, no models, and no network. The
+deploy workflow runs them before every deploy, the same way:
+
+```
+python3 -m venv .venv
+.venv/bin/pip install -r requirements-test.txt
+.venv/bin/python -m unittest discover -s tests
+```
+
 `tools/` holds the end-to-end check. It needs Docker and `fiddle_score`, the app's score
 tool, which lives in the app's own repository and isn't published here. From the app's
 repository:

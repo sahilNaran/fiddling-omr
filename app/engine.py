@@ -83,6 +83,9 @@ class HomrEngine:
         )
         xml_args = XmlGeneratorArguments(False, None, None)
 
+        # Pages are recognised sequentially: homr's ONNX Runtime sessions already saturate
+        # all CPU cores per page, title_detection holds module-level singleton state, and
+        # running pages concurrently would multiply the ~2.4 GB peak RSS.
         xml_paths: list[str] = []
         page_seconds: list[float] = []
         for number, page in enumerate(pages, start=1):

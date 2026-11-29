@@ -1,0 +1,5 @@
+# What the tests need beyond requirements.txt, pinned. The API tests drive the app in process
+# through httpx.ASGITransport, so no test opens a network connection. The image doesn't use it.
+-r requirements.txt
+httpx==0.28.1
+httpcore==1.0.9

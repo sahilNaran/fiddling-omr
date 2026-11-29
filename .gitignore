@@ -3,3 +3,6 @@ testdata/
 results/
 results-*.log
 __pycache__/
+
+# The tests' virtual environment (README.md, Checking it)
+.venv/

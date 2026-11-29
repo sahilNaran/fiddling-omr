@@ -90,6 +90,7 @@ queue: asyncio.Queue[str] = asyncio.Queue()
 accepted: list[tuple[float, int]] = []
 worker = Worker(max_side=MAX_SIDE, max_jobs_per_process=JOBS_PER_PROCESS)
 last_request = time.monotonic()
+in_flight_uploads = 0
 
 
 def _iso(t: float | None) -> str | None:
@@ -172,18 +173,29 @@ async def _run_jobs() -> None:
             log.info("job %s failed: %s%s", job.short_id, code, f" ({where})" if where else "")
 
 
+def _reap_once() -> bool:
+    now = time.time()
+    for job in list(jobs.values()):
+        if job.expires_at is not None and job.expires_at <= now:
+            jobs.pop(job.id, None)
+            _discard_files(job)
+            log.info("job %s expired", job.short_id)
+    if (
+        IDLE_EXIT
+        and not jobs
+        and in_flight_uploads == 0
+        and time.monotonic() - last_request > IDLE_EXIT
+    ):
+        log.info("idle for %d s with no jobs, shutting down", IDLE_EXIT)
+        os.kill(os.getpid(), signal.SIGTERM)
+        return True
+    return False
+
+
 async def _reap() -> None:
     while True:
         await asyncio.sleep(15)
-        now = time.time()
-        for job in list(jobs.values()):
-            if job.expires_at is not None and job.expires_at <= now:
-                jobs.pop(job.id, None)
-                _discard_files(job)
-                log.info("job %s expired", job.short_id)
-        if IDLE_EXIT and not jobs and time.monotonic() - last_request > IDLE_EXIT:
-            log.info("idle for %d s with no jobs, shutting down", IDLE_EXIT)
-            os.kill(os.getpid(), signal.SIGTERM)
+        if _reap_once():
             return
 
 
@@ -203,22 +215,15 @@ async def lifespan(_: FastAPI):
 
 
 class BodyLimit:
-    """Rejects request bodies over the limit, whether or not they declare a length.
-
-    Also notes when the last real request came, for the idle shutdown. Health checks
-    don't count, or the host's own checks would keep the machine awake.
-    """
+    """Rejects request bodies over the limit, whether or not they declare a length."""
 
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        global last_request
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        if scope["path"] != "/health":
-            last_request = time.monotonic()
         headers = dict(scope["headers"])
         declared = headers.get(b"content-length")
         if declared is not None and declared.isdigit() and int(declared) > MAX_BODY_BYTES:
@@ -275,12 +280,13 @@ async def _http_error(_: Request, e: HTTPException) -> JSONResponse:
 
 
 def _authorise(request: Request) -> None:
-    if not TOKEN:
-        return
-    header = request.headers.get("authorization", "")
-    scheme, _, given = header.partition(" ")
-    if scheme.lower() != "bearer" or not hmac.compare_digest(given.strip(), TOKEN):
-        raise ApiError(401, "unauthorised", "A valid bearer token is required.")
+    global last_request
+    if TOKEN:
+        header = request.headers.get("authorization", "")
+        scheme, _, given = header.partition(" ")
+        if scheme.lower() != "bearer" or not hmac.compare_digest(given.strip(), TOKEN):
+            raise ApiError(401, "unauthorised", "A valid bearer token is required.")
+    last_request = time.monotonic()
 
 
 def _find(job_id: str) -> Job:
@@ -316,70 +322,98 @@ async def source() -> dict:
     }
 
 
-@app.post("/v1/jobs", status_code=202)
-async def create_job(request: Request, response: Response) -> dict:
-    _authorise(request)
+def _check_queue_limit() -> None:
     if sum(1 for j in jobs.values() if j.status == "queued") >= MAX_WAITING:
         raise ApiError(503, "queue_full", "Too many scans are waiting. Try again in a minute.")
-    content_type = request.headers.get("content-type", "")
-    if not content_type.startswith("multipart/form-data"):
+
+
+def _check_daily_limit(now: float, page_count: int) -> None:
+    if MAX_PAGES_PER_DAY and _pages_today(now) + page_count > MAX_PAGES_PER_DAY:
         raise ApiError(
-            415, "expected_multipart", "Send the pages as multipart/form-data in fields named pages."
+            503, "daily_limit", "The sheet reader has read all it can for today. Try again tomorrow."
         )
 
+
+@app.post("/v1/jobs", status_code=202)
+async def create_job(request: Request, response: Response) -> dict:
+    global in_flight_uploads, last_request
+    _authorise(request)
+    in_flight_uploads += 1
     job_id = secrets.token_urlsafe(16)
     workdir = WORK_DIR / job_id
+    queued = False
     try:
-        async with request.form(max_files=MAX_PAGES + 1, max_fields=MAX_PAGES + 5) as form:
-            files = [f for f in form.getlist("pages") if isinstance(f, UploadFile)]
-            if not files:
-                raise ApiError(400, "no_pages", "Attach at least one page in a field named pages.")
-            if len(files) > MAX_PAGES:
-                raise ApiError(
-                    413, "too_many_pages", f"A job takes at most {MAX_PAGES} pages, not {len(files)}."
-                )
-            if MAX_PAGES_PER_DAY and _pages_today(time.time()) + len(files) > MAX_PAGES_PER_DAY:
-                raise ApiError(
-                    503, "daily_limit", "The sheet reader has read all it can for today. Try again tomorrow."
-                )
-            workdir.mkdir(mode=0o700)
-            uploads = []
-            for number, upload in enumerate(files, start=1):
-                data = await upload.read(MAX_PAGE_BYTES + 1)
-                if len(data) > MAX_PAGE_BYTES:
-                    raise ApiError(
-                        413,
-                        "page_too_large",
-                        f"Page {number} is larger than {MAX_PAGE_BYTES // (1024 * 1024)} MB.",
-                    )
-                try:
-                    extension = check_upload(data, number, MAX_PIXELS)
-                except UploadProblem as p:
-                    status = {"unsupported_image": 415, "image_too_large": 413}.get(p.code, 422)
-                    raise ApiError(status, p.code, p.message) from None
-                path = workdir / f"upload-{number:02d}.{extension}"
-                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                with os.fdopen(fd, "wb") as out:
-                    out.write(data)
-                uploads.append(path)
-    except ApiError as e:
-        shutil.rmtree(workdir, ignore_errors=True)
-        log.info("rejected an upload: %s", e.detail["code"])
-        raise
-    except Exception as e:
-        shutil.rmtree(workdir, ignore_errors=True)
-        if "Too many files" in str(e):
-            raise ApiError(413, "too_many_pages", f"A job takes at most {MAX_PAGES} pages.") from None
-        log.info("rejected an upload that couldn't be parsed")
-        raise ApiError(400, "bad_upload", "The upload couldn't be read as multipart/form-data.") from None
+        _check_queue_limit()
+        content_type = request.headers.get("content-type", "")
+        if not content_type.startswith("multipart/form-data"):
+            raise ApiError(
+                415, "expected_multipart", "Send the pages as multipart/form-data in fields named pages."
+            )
 
-    job = Job(id=job_id, pages=len(uploads), workdir=workdir, uploads=uploads)
-    jobs[job_id] = job
-    accepted.append((job.created_at, job.pages))
-    queue.put_nowait(job_id)
-    log.info("job %s queued with %d page(s)", job.short_id, job.pages)
-    response.headers["Location"] = f"/v1/jobs/{job_id}"
-    return _job_json(job)
+        try:
+            async with request.form(max_files=MAX_PAGES + 1, max_fields=MAX_PAGES + 5) as form:
+                files = [f for f in form.getlist("pages") if isinstance(f, UploadFile)]
+                if not files:
+                    raise ApiError(400, "no_pages", "Attach at least one page in a field named pages.")
+                if len(files) > MAX_PAGES:
+                    raise ApiError(
+                        413, "too_many_pages", f"A job takes at most {MAX_PAGES} pages, not {len(files)}."
+                    )
+                _check_daily_limit(time.time(), len(files))
+                workdir.mkdir(mode=0o700)
+                uploads = []
+                for number, upload in enumerate(files, start=1):
+                    data = await upload.read(MAX_PAGE_BYTES + 1)
+                    if len(data) > MAX_PAGE_BYTES:
+                        raise ApiError(
+                            413,
+                            "page_too_large",
+                            f"Page {number} is larger than {MAX_PAGE_BYTES // (1024 * 1024)} MB.",
+                        )
+                    try:
+                        extension = check_upload(data, number, MAX_PIXELS)
+                    except UploadProblem as p:
+                        status = {"unsupported_image": 415, "image_too_large": 413}.get(p.code, 422)
+                        raise ApiError(status, p.code, p.message) from None
+                    path = workdir / f"upload-{number:02d}.{extension}"
+                    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    with os.fdopen(fd, "wb") as out:
+                        out.write(data)
+                    uploads.append(path)
+        except ApiError as e:
+            shutil.rmtree(workdir, ignore_errors=True)
+            log.info("rejected an upload: %s", e.detail["code"])
+            raise
+        except Exception as e:
+            shutil.rmtree(workdir, ignore_errors=True)
+            if "Too many files" in str(e):
+                raise ApiError(413, "too_many_pages", f"A job takes at most {MAX_PAGES} pages.") from None
+            log.info("rejected an upload that couldn't be parsed")
+            raise ApiError(400, "bad_upload", "The upload couldn't be read as multipart/form-data.") from None
+
+        # Re-check synchronously after all awaits so concurrent uploads cannot bypass limits.
+        now = time.time()
+        try:
+            _check_queue_limit()
+            _check_daily_limit(now, len(uploads))
+        except ApiError as e:
+            shutil.rmtree(workdir, ignore_errors=True)
+            log.info("rejected an upload: %s", e.detail["code"])
+            raise
+
+        job = Job(id=job_id, pages=len(uploads), workdir=workdir, uploads=uploads, created_at=now)
+        jobs[job_id] = job
+        accepted.append((job.created_at, job.pages))
+        queue.put_nowait(job_id)
+        queued = True
+        log.info("job %s queued with %d page(s)", job.short_id, job.pages)
+        response.headers["Location"] = f"/v1/jobs/{job_id}"
+        return _job_json(job)
+    finally:
+        if not queued:
+            shutil.rmtree(workdir, ignore_errors=True)
+        in_flight_uploads -= 1
+        last_request = time.monotonic()
 
 
 @app.get("/v1/jobs/{job_id}")

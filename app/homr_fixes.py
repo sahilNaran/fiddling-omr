@@ -42,37 +42,78 @@ def _move_forward_repeats(part: ET.Element) -> None:
                 measure.remove(barline)
 
 
+def _is_empty(measure: ET.Element) -> bool:
+    return measure.find("note") is None and measure.find("forward") is None
+
+
+def _merge_barline_children(dest: ET.Element, children: list[ET.Element]) -> None:
+    for child in children:
+        if child.tag == "repeat" and dest.find("repeat") is not None:
+            continue
+        repeat = dest.find("repeat")
+        if child.tag == "ending" and repeat is not None:
+            dest.insert(list(dest).index(repeat), child)  # MusicXML puts ending first
+        else:
+            dest.append(child)
+
+
 def _drop_empty_measures(part: ET.Element) -> None:
     measures = part.findall("measure")
     before: ET.Element | None = None  # the last bar kept
-    for i, measure in enumerate(measures):
-        if measure.find("note") is not None or measure.find("forward") is not None:
-            before = measure
+    i = 0
+    while i < len(measures):
+        if not _is_empty(measures[i]):
+            before = measures[i]
+            i += 1
             continue
-        after = measures[i + 1] if i + 1 < len(measures) else None
+
+        j = i
+        while j < len(measures) and _is_empty(measures[j]):
+            j += 1
+        run = measures[i:j]
+        after = measures[j] if j < len(measures) else None
+
         if before is None and after is None:
-            before = measure
-            continue
-        for barline in measure.findall("barline"):
-            location = barline.get("location", "right")
-            if (location == "right" and before is not None) or after is None:
-                target, side = before, "right"
-            else:
-                target, side = after, "left"
-            dest = _barline(target, side)
-            for child in list(barline):
-                if child.tag == "repeat" and dest.find("repeat") is not None:
-                    continue
-                repeat = dest.find("repeat")
-                if child.tag == "ending" and repeat is not None:
-                    dest.insert(list(dest).index(repeat), child)  # MusicXML puts ending first
-                else:
-                    dest.append(child)
+            before = run[0]
+            run = run[1:]
+
         if after is not None:
-            carried = [c for c in measure if c.tag in ("attributes", "print", "direction")]
+            carried = [c for m in run for c in m if c.tag in ("attributes", "print", "direction")]
             for offset, child in enumerate(carried):
                 after.insert(offset, child)
-        part.remove(measure)
+
+        for measure in run:
+            for barline in measure.findall("barline"):
+                location = barline.get("location", "right")
+                if location == "right":
+                    if before is not None:
+                        _merge_barline_children(_barline(before, "right"), list(barline))
+                    elif after is not None:
+                        opening = [
+                            c
+                            for c in list(barline)
+                            if not (c.tag == "repeat" and c.get("direction") == "backward")
+                            and not (c.tag == "ending" and c.get("type") in ("stop", "discontinue"))
+                        ]
+                        if opening:
+                            _merge_barline_children(_barline(after, "left"), opening)
+                else:
+                    if after is not None:
+                        _merge_barline_children(_barline(after, "left"), list(barline))
+                    elif before is not None:
+                        # No following measure exists; never misplace a left forward repeat or
+                        # opening ending onto the preceding bar's right barline.
+                        closing = [
+                            c
+                            for c in list(barline)
+                            if c.tag == "ending" and c.get("type") in ("stop", "discontinue")
+                        ]
+                        if closing:
+                            _merge_barline_children(_barline(before, "right"), closing)
+            part.remove(measure)
+
+        i = j
+
     first = part.find("measure")
     start = 0 if first is not None and first.get("number") == "0" else 1
     for n, measure in enumerate(part.findall("measure"), start=start):

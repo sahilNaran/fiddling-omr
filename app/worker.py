@@ -91,9 +91,12 @@ def _child(conn: Connection, max_side: int) -> None:
 class Worker:
     """Owns the child process. Call run() from one thread at a time."""
 
-    def __init__(self, max_side: int, max_jobs_per_process: int) -> None:
+    def __init__(
+        self, max_side: int, max_jobs_per_process: int, startup_timeout: float = 300
+    ) -> None:
         self.max_side = max_side
         self.max_jobs = max_jobs_per_process
+        self.startup_timeout = startup_timeout
         self.engine_name = "unknown"
         self.engine_version = "unknown"
         self._proc: mp.process.BaseProcess | None = None
@@ -101,48 +104,87 @@ class Worker:
         self._jobs_done = 0
         self.ready = False
 
+    @staticmethod
+    def _close_conn(conn: Connection | None) -> None:
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def _cleanup_failed(self, *, kill: bool) -> None:
+        self.ready = False
+        conn, proc = self._conn, self._proc
+        self._conn = self._proc = None
+        self._close_conn(conn)
+        if proc is not None:
+            if kill and proc.is_alive():
+                proc.kill()
+            proc.join(5)
+            if proc.is_alive():
+                proc.kill()
+                proc.join(5)
+
     def start(self) -> None:
+        self.ready = False
+        if self._proc is not None or self._conn is not None:
+            self.stop()
         parent, child = _ctx.Pipe()
         proc = _ctx.Process(target=_child, args=(child, self.max_side), daemon=True)
         proc.start()
         child.close()
         # The first message says the engine has loaded.
-        if not parent.poll(300):
-            proc.kill()
-            raise RuntimeError("The recognition process didn't start within 300 seconds.")
-        _, self.engine_name, self.engine_version = parent.recv()
+        try:
+            if not parent.poll(self.startup_timeout):
+                raise RuntimeError(
+                    f"The recognition process didn't start within {int(self.startup_timeout)} seconds."
+                )
+            _, self.engine_name, self.engine_version = parent.recv()
+        except BaseException:
+            if proc.is_alive():
+                proc.kill()
+            proc.join(5)
+            self._close_conn(parent)
+            self.ready = False
+            raise
         self._proc, self._conn, self._jobs_done = proc, parent, 0
         self.ready = True
 
     def stop(self) -> None:
         self.ready = False
-        if self._conn is not None:
+        conn, proc = self._conn, self._proc
+        self._proc = self._conn = None
+        if conn is not None:
             try:
-                self._conn.send(None)
+                conn.send(None)
             except (BrokenPipeError, OSError):
                 pass
-        if self._proc is not None:
-            self._proc.join(5)
-            if self._proc.is_alive():
-                self._proc.kill()
-        self._proc = self._conn = None
+            self._close_conn(conn)
+        if proc is not None:
+            proc.join(5)
+            if proc.is_alive():
+                proc.kill()
+                proc.join(5)
 
     def run(self, uploads: list[Path], workdir: Path, timeout: float) -> Outcome:
         if self._proc is None or not self._proc.is_alive():
             self.start()
         assert self._conn is not None and self._proc is not None
-        self._conn.send(([str(u) for u in uploads], str(workdir)))
+        try:
+            self._conn.send(([str(u) for u in uploads], str(workdir)))
+        except (BrokenPipeError, OSError):
+            self._cleanup_failed(kill=True)
+            return Outcome(
+                False, error_code="engine_crashed", error_message="Recognition stopped unexpectedly."
+            )
         if not self._conn.poll(timeout):
-            self._proc.kill()
-            self._proc.join()
-            self._proc = None
+            self._cleanup_failed(kill=True)
             return Outcome(False, error_code="timeout", error_message="Recognition took too long.")
         try:
             outcome: Outcome = self._conn.recv()
-        except EOFError:
+        except (EOFError, OSError):
             # The process died, most likely killed for running out of memory.
-            self._proc.join()
-            self._proc = None
+            self._cleanup_failed(kill=False)
             return Outcome(
                 False, error_code="engine_crashed", error_message="Recognition stopped unexpectedly."
             )
