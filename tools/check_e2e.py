@@ -5,8 +5,8 @@
     python3 tools/check_e2e.py --url http://host:8080 --token SECRET
     python3 tools/check_e2e.py --env OMR_MAX_SIDE=3000 --only twinkle
 
-For each case in testdata/manifest.json (see make_test_images.py) it submits the pages
-as one job over HTTP, polls until the job ends, fetches the MusicXML, imports it with
+For each case in testdata/manifest.json (see make_test_images.py) it declares the pages
+as one job, uploads each to the address the job gives, starts it, polls until the job ends, fetches the MusicXML, imports it with
 the app's own importer (build/omr/core/fiddle_score), and compares the notes with the
 source score as imported by the same tool. It prints the numbers and writes every
 MusicXML file and a summary.json to results/.
@@ -48,7 +48,11 @@ class Api:
         h = dict(headers or {})
         if self.token:
             h["Authorization"] = f"Bearer {self.token}"
-        req = urllib.request.Request(self.url + path, data=body, method=method, headers=h)
+        return self._send(method, self.url + path, body, h)
+
+    @staticmethod
+    def _send(method: str, url: str, body: bytes | None, headers: dict):
+        req = urllib.request.Request(url, data=body, method=method, headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=60) as r:
                 return r.status, r.read()
@@ -62,22 +66,33 @@ class Api:
             return None
         return json.loads(body) if status == 200 else None
 
-    def submit(self, files: list[Path]) -> tuple[int, dict]:
-        boundary = uuid.uuid4().hex
-        parts = []
-        for f in files:
-            ctype = "image/png" if f.suffix == ".png" else "image/jpeg"
-            parts.append(
-                f'--{boundary}\r\nContent-Disposition: form-data; name="pages"; filename="{f.name}"\r\n'
-                f"Content-Type: {ctype}\r\n\r\n".encode()
-                + f.read_bytes()
-                + b"\r\n"
-            )
-        body = b"".join(parts) + f"--{boundary}--\r\n".encode()
-        status, raw = self._request(
-            "POST", "/v1/jobs", body, {"Content-Type": f"multipart/form-data; boundary={boundary}"}
-        )
+    def create(self, pages: list[tuple[int, str]]) -> tuple[int, dict]:
+        """Declares the pages: (bytes, type) each, in page order."""
+        body = json.dumps({"pages": [{"bytes": n, "type": t} for n, t in pages]}).encode()
+        status, raw = self._request("POST", "/v1/jobs", body, {"Content-Type": "application/json"})
         return status, json.loads(raw)
+
+    @classmethod
+    def upload(cls, target: dict, data: bytes) -> tuple[int, bytes]:
+        """Sends one page exactly as the job said: that method, those headers, no token."""
+        return cls._send(target["method"], target["url"], data, dict(target["headers"]))
+
+    def start(self, job_id: str) -> tuple[int, dict]:
+        status, raw = self._request("POST", f"/v1/jobs/{job_id}/start", b"", {"Content-Type": "application/json"})
+        return status, json.loads(raw)
+
+    def submit(self, files: list[Path]) -> tuple[int, dict]:
+        """Declares, uploads, and starts a job. The status is the first step that refused."""
+        datas = [f.read_bytes() for f in files]
+        kinds = ["image/png" if f.suffix == ".png" else "image/jpeg" for f in files]
+        status, job = self.create([(len(d), k) for d, k in zip(datas, kinds)])
+        if status != 201:
+            return status, job
+        for target, data in zip(job["uploads"], datas):
+            status, raw = self.upload(target, data)
+            if status != 200:
+                return status, {"error": {"code": "upload_refused", "message": raw[:200].decode(errors="replace")}}
+        return self.start(job["id"])
 
     def job(self, job_id: str) -> dict:
         _, raw = self._request("GET", f"/v1/jobs/{job_id}")
@@ -99,8 +114,8 @@ def run_job(api: Api, files: list[Path]) -> tuple[dict, bytes | None, float]:
     status, job = api.submit(files)
     if status != 202:
         raise RuntimeError(f"submitting gave HTTP {status}: {job}")
-    while job["status"] in ("queued", "running"):
-        time.sleep(0.25)
+    while job["status"] in ("uploading", "queued", "running"):
+        time.sleep(0.25 if "localhost" in api.url else 2)
         job = api.job(job["id"])
     wall = time.monotonic() - started
     xml = api.musicxml(job["id"]) if job["status"] == "done" else None

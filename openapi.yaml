@@ -1,21 +1,32 @@
 openapi: 3.1.0
 info:
   title: Fiddling sheet reader
-  version: 1.0.0
+  version: 2.0.0
   summary: Turns photos of printed sheet music into MusicXML.
   description: |
-    Submit the photographed pages of one piece as a job, poll the job until it's done,
-    then fetch one MusicXML document for the whole piece, pages in the order sent.
+    Declare the photographed pages of one piece as a job, upload each page to the
+    address the job gives, start the job, poll it until it's done, then fetch one
+    MusicXML document for the whole piece, pages in the order declared.
 
-    Recognition runs one job at a time and takes roughly 20 to 40 seconds a page, so a
-    job may wait in a queue first. Poll every 2 seconds or so (the Retry-After header
-    says how long to wait). Delete the job once you have the score.
+    1. POST /v1/jobs with the size and type of each page. The answer (201) carries an
+       upload address for each page.
+    2. Send each page's bytes to its address, with exactly the method and headers given
+       and nothing else: no Authorization header. On AWS the address is a presigned S3
+       URL that refuses a body of any other size or type; locally it's an address on the
+       service itself. Addresses last ten minutes (upload_expires_at).
+    3. POST /v1/jobs/{jobId}/start. It checks every page arrived at its declared size,
+       counts the pages against the service's ceilings, and starts reading.
+    4. Poll GET /v1/jobs/{jobId}, waiting as long as Retry-After says, until the status
+       is done or failed. Reading takes roughly 30 to 50 seconds; on AWS a job's pages
+       are read side by side, so a few pages take little longer than one.
+    5. GET /v1/jobs/{jobId}/musicxml, then DELETE the job.
 
-    Privacy: page images are deleted as soon as recognition finishes, whether it
-    worked or not. Finished jobs, and their scores, are deleted when they expire
-    (expires_at, 10 minutes after finishing by default) or when you delete them.
-    Jobs live in the memory of a single server process, so a restart loses them: treat
-    job_not_found as "send the pages again".
+    Every answer carries a standard Date header, which the app can count by.
+
+    Privacy: each upload is deleted as soon as its page has been prepared for reading,
+    the prepared copy as soon as reading ends, and the score when you delete the job or
+    ten minutes after it finished at the latest. A job whose pages never all arrive is
+    deleted after 15 minutes. Treat job_not_found as "send the pages again".
 
     The service is licensed under the AGPL-3.0 because it runs homr. GET /source says
     where its source is.
@@ -26,6 +37,11 @@ info:
 servers:
   - url: http://localhost:8080
     description: Local Docker container
+  - url: https://{functionUrl}
+    description: AWS Lambda function URL
+    variables:
+      functionUrl:
+        default: example.lambda-url.eu-west-2.on.aws
 
 security:
   - bearer: []
@@ -34,20 +50,17 @@ paths:
   /v1/jobs:
     post:
       operationId: createJob
-      summary: Submit the pages of one piece
+      summary: Declare the pages of one piece
       description: |
-        Send 1 to max_pages images (JPEG or PNG) as multipart/form-data, each in a
-        field named `pages`, in page order. The job is queued at once and the
-        response comes straight back; it doesn't wait for recognition.
+        Declare 1 to max_pages pages, in page order, each with its exact size in bytes
+        and its type (image/jpeg or image/png). Nothing is read or charged yet.
 
-        Check sizes against GET /health's limits before sending. A body whose declared
-        length is over the total limit gets 413 `request_too_large` at once, and the
-        connection is closed without reading the rest, so a client still sending may
-        see the connection drop instead of the 413.
+        If today's page ceiling or this month's compute ceiling would refuse the start,
+        the answer says so now (503), before any page is sent.
       requestBody:
         required: true
         content:
-          multipart/form-data:
+          application/json:
             schema:
               type: object
               required: [pages]
@@ -57,39 +70,73 @@ paths:
                   minItems: 1
                   maxItems: 10
                   items:
-                    type: string
-                    format: binary
-                    contentMediaType: image/jpeg
-                  description: JPEG or PNG, at most 20 MB and 60 megapixels each.
-            encoding:
+                    type: object
+                    required: [bytes, type]
+                    properties:
+                      bytes: { type: integer, minimum: 1, description: "At most max_page_bytes (20 MB)." }
+                      type: { type: string, enum: [image/jpeg, image/png] }
+            example:
               pages:
-                contentType: image/jpeg, image/png
+                - { bytes: 2345678, type: image/jpeg }
+                - { bytes: 2109876, type: image/jpeg }
       responses:
-        "202":
-          description: Queued.
+        "201":
+          description: Created, waiting for its pages.
           headers:
             Location:
               description: The job's URL.
               schema: { type: string }
+            Retry-After:
+              schema: { type: integer }
           content:
             application/json:
-              schema: { $ref: "#/components/schemas/Job" }
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Job"
+                  - type: object
+                    required: [uploads, upload_expires_at]
+                    properties:
+                      uploads:
+                        type: array
+                        items: { $ref: "#/components/schemas/Upload" }
+                      upload_expires_at: { type: string, format: date-time }
         "400":
-          description: "`no_pages` or `bad_upload`."
+          description: "`no_pages`, or `bad_upload` for a body that isn't that JSON."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "401": { $ref: "#/components/responses/Unauthorised" }
         "413":
-          description: "`too_many_pages`, `page_too_large`, `image_too_large` (pixels), or `request_too_large`."
+          description: "`too_many_pages` or `page_too_large`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "415":
-          description: "`unsupported_image` (not a JPEG or PNG, or can't be opened) or `expected_multipart`."
+          description: "`unsupported_image`: a type other than image/jpeg or image/png."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
-        "422":
-          description: "`image_too_small`: under 300 pixels on its short side."
+        "503": { $ref: "#/components/responses/Ceiling" }
+
+  /v1/jobs/{jobId}/start:
+    parameters:
+      - $ref: "#/components/parameters/JobId"
+    post:
+      operationId: startJob
+      summary: Start reading once every page has arrived
+      description: |
+        Idempotent: on a job that has started already, it returns the job as it is and
+        starts nothing. A refused start leaves the job waiting for its pages, so it can
+        be sent again once the problem is fixed.
+      responses:
+        "202":
+          description: Started (queued or running), or already started.
+          headers:
+            Retry-After:
+              schema: { type: integer }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Job" }
+        "401": { $ref: "#/components/responses/Unauthorised" }
+        "404": { $ref: "#/components/responses/JobNotFound" }
+        "409":
+          description: "`bad_upload`: a page is missing or isn't its declared size. The message names it."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
-        "503":
-          description: "`queue_full`: too many jobs waiting, try again in a minute. Or `daily_limit`: the service has read as many pages as it takes in 24 hours."
-          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "503": { $ref: "#/components/responses/Ceiling" }
 
   /v1/jobs/{jobId}:
     parameters:
@@ -99,10 +146,10 @@ paths:
       summary: Poll a job
       responses:
         "200":
-          description: The job. While it's queued or running, Retry-After says when to ask again.
+          description: The job. While it's uploading, queued, or running, Retry-After says when to ask again.
           headers:
             Retry-After:
-              description: Seconds to wait before polling again. Only while queued or running.
+              description: Seconds to wait before polling again (2 locally, 3 on AWS).
               schema: { type: integer }
           content:
             application/json:
@@ -113,8 +160,9 @@ paths:
       operationId: deleteJob
       summary: Delete a job and everything it holds
       description: |
-        Deletes the job, its images if they're still there, and its score. A job that's
-        running finishes in the background, and its result is thrown away.
+        Works in every state. Deletes the job, its pages wherever they are, and its
+        score. A page being read when the job is deleted is thrown away, and nothing
+        after it is read.
       responses:
         "204": { description: Deleted. }
         "401": { $ref: "#/components/responses/Unauthorised" }
@@ -135,17 +183,20 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorised" }
         "404": { $ref: "#/components/responses/JobNotFound" }
         "409":
-          description: "`not_ready` while queued or running, `job_failed` if it failed."
+          description: "`not_ready` until done, `job_failed` if it failed."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
 
   /health:
     get:
       operationId: health
-      summary: Whether the service is up and its engine loaded
+      summary: Whether the service can take a job
       security: []
       responses:
         "200":
-          description: Always 200 while the process runs. status is `starting` until the engine has loaded.
+          description: |
+            status is `ok` when the service can take a job, and `starting` while a local
+            server loads its engine. On AWS, waiting_jobs is 0 and running is false.
+            An AWS service whose breaker has tripped answers 429 to everything.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Health" }
@@ -175,7 +226,8 @@ components:
       scheme: bearer
       description: |
         The token set in OMR_TOKEN on the server. When OMR_TOKEN is unset (local
-        development) no token is needed.
+        development) no token is needed. Upload addresses carry their own permission
+        and must be sent without it.
 
   parameters:
     JobId:
@@ -191,8 +243,28 @@ components:
     JobNotFound:
       description: "`job_not_found`: never existed, deleted, expired, or lost in a restart."
       content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    Ceiling:
+      description: |
+        `daily_limit`: the service has read as many pages as it takes in a UTC day.
+        `monthly_limit`: it has used its compute for the UTC month ("The sheet reader has
+        read all it can for this month. Try again next month."). Locally, also
+        `queue_full`: too many jobs waiting, try again in a minute.
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
 
   schemas:
+    Upload:
+      type: object
+      required: [page, method, url, headers]
+      properties:
+        page: { type: integer, minimum: 1 }
+        method: { type: string, enum: [PUT] }
+        url: { type: string, format: uri, description: Send the page here, with no Authorization header. }
+        headers:
+          type: object
+          additionalProperties: { type: string }
+          description: Send exactly these headers (and the Content-Length the body implies).
+          example: { Content-Type: image/jpeg }
+
     Job:
       type: object
       required: [id, status, pages, queue_position, created_at, started_at, finished_at,
@@ -201,14 +273,14 @@ components:
         id: { type: string, description: Unguessable; treat it as a secret. }
         status:
           type: string
-          enum: [queued, running, done, failed]
+          enum: [uploading, queued, running, done, failed]
         pages: { type: integer, minimum: 1 }
         queue_position:
           type: [integer, "null"]
           minimum: 1
-          description: 1 means next in line. Null unless queued.
+          description: 1 means next in line. Only a local server knows; null on AWS and unless queued.
         created_at: { type: string, format: date-time }
-        started_at: { type: [string, "null"], format: date-time }
+        started_at: { type: [string, "null"], format: date-time, description: When reading began. }
         finished_at: { type: [string, "null"], format: date-time }
         expires_at:
           type: [string, "null"]
@@ -217,14 +289,18 @@ components:
         page_seconds:
           type: [array, "null"]
           items: { type: number }
-          description: Recognition time for each page. Null until done.
+          description: Recognition time for each page, in page order. Null until done.
         error:
           oneOf:
             - type: "null"
             - $ref: "#/components/schemas/ErrorBody"
           description: |
-            Set when status is failed. Codes: `unreadable` (no staves found; the
-            message names the page), `timeout`, `engine_crashed`, `engine_error`.
+            Set when status is failed, from the first page that failed. Codes:
+            `unreadable` (no staves found; the message names the page),
+            `unsupported_image` (not a JPEG or PNG that can be opened),
+            `image_too_large` (over max_pixels), `image_too_small` (under 300 pixels on
+            its short side), `bad_upload` (a page went missing), `timeout`,
+            `engine_crashed`, `engine_error`.
         musicxml_url:
           type: [string, "null"]
           description: Path of the score, relative to the server. Set only when done.
@@ -237,13 +313,13 @@ components:
       example:
         id: kGn7-twS7hYcOtbFK7LfJw
         status: done
-        pages: 1
+        pages: 2
         queue_position: null
-        created_at: "2026-11-19T18:28:06Z"
-        started_at: "2026-11-19T18:28:06Z"
-        finished_at: "2026-11-19T18:28:30Z"
-        expires_at: "2026-11-19T18:38:30Z"
-        page_seconds: [24.1]
+        created_at: "2026-12-02T12:21:18Z"
+        started_at: "2026-12-02T12:21:22Z"
+        finished_at: "2026-12-02T12:22:04Z"
+        expires_at: "2026-12-02T12:29:04Z"
+        page_seconds: [40.5, 33.4]
         error: null
         musicxml_url: /v1/jobs/kGn7-twS7hYcOtbFK7LfJw/musicxml
         engine: { name: homr, version: 0.7.1 }

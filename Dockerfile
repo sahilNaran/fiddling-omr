@@ -3,8 +3,12 @@
 # Build: docker build -t fiddling-omr omr-service
 # Run:   docker run --rm -p 8080:8080 fiddling-omr
 #
+# The same image runs on AWS Lambda: each function sets its own entry point
+# (python -m awslambdaric) and command (app.handlers.api or app.handlers.worker), and
+# HOME=/tmp, since only /tmp is writable there. See aws/reader.yaml.
+#
 # Nothing here is tied to one CPU architecture: every dependency ships wheels for
-# both arm64 and amd64, so `docker build --platform linux/amd64` works as well.
+# both arm64 and amd64. Lambda runs it on arm64.
 
 FROM python:3.12-slim-bookworm
 

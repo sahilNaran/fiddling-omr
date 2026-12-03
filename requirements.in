@@ -3,3 +3,7 @@ fastapi
 uvicorn
 python-multipart
 Pillow
+# AWS: Mangum adapts the FastAPI app to Lambda, awslambdaric runs it in the image.
+mangum
+boto3
+awslambdaric

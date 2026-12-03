@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """The recognition engine behind one small interface, so homr can be swapped out.
 
-An engine turns page images, in page order, into one MusicXML document. Engines run
-inside the worker process (see worker.py), never in the web process.
+An engine reads one page image to MusicXML, and joins pages read that way into one
+document for the piece. Keeping the two apart lets separate workers read a job's pages
+and one of them join the results. Engines run inside the worker's child process (see
+worker.py), never in the web process.
 """
 
 from __future__ import annotations
@@ -18,13 +20,13 @@ from app import homr_fixes
 
 
 class RecognitionError(Exception):
-    """The engine couldn't read the pages. The message is safe to show to the user."""
+    """The engine couldn't read a page. The message is safe to show to the user."""
 
 
 @dataclass
-class Recognition:
+class PageReading:
     musicxml: str
-    page_seconds: list[float]
+    seconds: float
 
 
 class Engine(Protocol):
@@ -32,19 +34,30 @@ class Engine(Protocol):
     version: str
 
     def warm_up(self) -> None:
-        """Load whatever can be loaded ahead of the first job."""
+        """Load whatever can be loaded ahead of the first page."""
 
-    def recognise(self, pages: list[Path], workdir: Path) -> Recognition:
-        """Reads the pages in order and returns one MusicXML document for the piece."""
+    def read_page(self, page: Path, number: int) -> PageReading:
+        """Reads one prepared page image. number is its place in the job, for messages."""
+
+    def join(self, pages: list[str], workdir: Path) -> str:
+        """Joins pages read by read_page, in page order, into one repaired document."""
+
+
+def engine_version() -> str:
+    """homr's version, read from its package metadata without importing it."""
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        return version("homr")
+    except PackageNotFoundError:
+        return "unknown"
 
 
 class HomrEngine:
     name = "homr"
 
     def __init__(self, title_detection: bool = True) -> None:
-        from importlib.metadata import version
-
-        self.version = version("homr")
+        self.version = engine_version()
         self.title_detection = title_detection
         self._ready = False
 
@@ -64,10 +77,9 @@ class HomrEngine:
             title_detection.download_ocr_weights()
         self._ready = True
 
-    def recognise(self, pages: list[Path], workdir: Path) -> Recognition:
+    def read_page(self, page: Path, number: int) -> PageReading:
         from homr import main as homr_main
         from homr.music_xml_generator import XmlGeneratorArguments
-        from homr.relieur import process_concat
 
         self.warm_up()
         config = homr_main.ProcessingConfig(
@@ -81,33 +93,39 @@ class HomrEngine:
             coreml_encoder=False,
             title_detection=self.title_detection,
         )
-        xml_args = XmlGeneratorArguments(False, None, None)
+        started = time.monotonic()
+        try:
+            xml_path = Path(homr_main.process_image(str(page), config, XmlGeneratorArguments(False, None, None)))
+        except Exception as e:
+            raise RecognitionError(_explain(e, number)) from e
+        seconds = time.monotonic() - started
+        try:
+            return PageReading(xml_path.read_text(encoding="utf-8"), seconds)
+        finally:
+            xml_path.unlink(missing_ok=True)
 
-        # Pages are recognised sequentially: homr's ONNX Runtime sessions already saturate
-        # all CPU cores per page, title_detection holds module-level singleton state, and
-        # running pages concurrently would multiply the ~2.4 GB peak RSS.
-        xml_paths: list[str] = []
-        page_seconds: list[float] = []
-        for number, page in enumerate(pages, start=1):
-            started = time.monotonic()
-            try:
-                xml_path = homr_main.process_image(str(page), config, xml_args)
-            except Exception as e:
-                raise RecognitionError(_explain(e, number)) from e
-            page_seconds.append(time.monotonic() - started)
-            xml_paths.append(xml_path)
-
+    def join(self, pages: list[str], workdir: Path) -> str:
         # homr's own merge (from relieur) joins the pages into one part, in page order.
-        if len(xml_paths) == 1:
-            musicxml = Path(xml_paths[0]).read_text(encoding="utf-8")
+        if len(pages) == 1:
+            musicxml = pages[0]
         else:
-            merged, _, _ = process_concat(xml_paths)
+            from homr.relieur import process_concat
+
+            paths = []
+            for number, text in enumerate(pages, start=1):
+                path = workdir / f"join-{number:02d}.musicxml"
+                path.write_text(text, encoding="utf-8")
+                paths.append(str(path))
+            try:
+                merged, _, _ = process_concat(paths)
+            finally:
+                for path in paths:
+                    Path(path).unlink(missing_ok=True)
             musicxml = ET.tostring(merged, encoding="unicode", xml_declaration=True)
         try:
-            musicxml = homr_fixes.repair(musicxml)
+            return homr_fixes.repair(musicxml)
         except ET.ParseError:
-            pass  # hand over what homr wrote; the app's importer copes or says why not
-        return Recognition(musicxml, page_seconds)
+            return musicxml  # hand over what homr wrote; the app's importer copes or says why not
 
 
 def _explain(e: Exception, page: int) -> str:

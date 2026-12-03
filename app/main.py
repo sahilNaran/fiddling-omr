@@ -7,7 +7,11 @@
 # both its code and its model weights. Anyone who uses the service over a network is
 # entitled to its source; GET /source says where to find it. Nothing in this folder may
 # be copied into the Fiddling app, which talks to the service only over HTTP.
-"""A job-based HTTP API that turns photos of printed sheet music into MusicXML."""
+"""A job-based HTTP API that turns photos of printed sheet music into MusicXML.
+
+The same app runs locally under uvicorn (python -m app) and on AWS Lambda behind a
+function URL (app/handlers.py). Only the backend differs: see jobs.py.
+"""
 
 from __future__ import annotations
 
@@ -15,46 +19,37 @@ import asyncio
 import contextlib
 import hmac
 import logging
-import os
 import secrets
 import shutil
-import signal
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
-from starlette.datastructures import UploadFile
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from app.prepare import UploadProblem, check_upload
-from app.worker import Worker
-
-
-def _env_int(name: str, default: int) -> int:
-    value = os.environ.get(name, "")
-    return int(value) if value.strip() else default
-
-
-TOKEN = os.environ.get("OMR_TOKEN", "")
-MAX_PAGES = _env_int("OMR_MAX_PAGES", 10)
-MAX_PAGE_BYTES = _env_int("OMR_MAX_PAGE_MB", 20) * 1024 * 1024
-MAX_PIXELS = _env_int("OMR_MAX_PIXELS", 60_000_000)
-MAX_SIDE = _env_int("OMR_MAX_SIDE", 4032)
-JOB_TTL = _env_int("OMR_JOB_TTL_SECONDS", 600)
-MAX_WAITING = _env_int("OMR_MAX_WAITING_JOBS", 20)
-MAX_PAGES_PER_DAY = _env_int("OMR_MAX_PAGES_PER_DAY", 0)
-PAGE_TIMEOUT = _env_int("OMR_PAGE_TIMEOUT_SECONDS", 300)
-IDLE_EXIT = _env_int("OMR_IDLE_EXIT_SECONDS", 0)
-JOBS_PER_PROCESS = _env_int("OMR_JOBS_PER_PROCESS", 50)
-WORK_DIR = Path(os.environ.get("OMR_WORK_DIR", "/tmp/omr"))
-SOURCE_URL = os.environ.get("OMR_SOURCE_URL", "")
-# Room for the multipart framing around the pages.
-MAX_BODY_BYTES = MAX_PAGES * MAX_PAGE_BYTES + 256 * 1024
+from app.config import Settings
+from app.jobs import (
+    ACTIVE,
+    SCORE,
+    TYPES,
+    BlobStore,
+    Charge,
+    Job,
+    JobStore,
+    Launcher,
+    day_key,
+    lane_pages,
+    month_key,
+    plan,
+    upload_name,
+)
 
 log = logging.getLogger("omr")
+
+# Old enough that no upload for a job still being created can be this recent.
+ORPHAN_AGE = 120
 
 
 class ApiError(HTTPException):
@@ -63,34 +58,10 @@ class ApiError(HTTPException):
 
 
 @dataclass
-class Job:
-    id: str
-    pages: int
-    workdir: Path
-    uploads: list[Path]
-    created_at: float = field(default_factory=time.time)
-    status: str = "queued"
-    started_at: float | None = None
-    finished_at: float | None = None
-    expires_at: float | None = None
-    musicxml: str | None = None
-    error: dict | None = None
-    page_seconds: list[float] | None = None
-
-    @property
-    def short_id(self) -> str:
-        return self.id[:8]
-
-
-jobs: dict[str, Job] = {}
-queue: asyncio.Queue[str] = asyncio.Queue()
-# When each accepted job arrived and how many pages it had, for the last 24 hours. Kept in
-# memory like the jobs, so it starts again whenever the service does. That is enough for its
-# purpose: heavy use keeps the service running, and it is heavy use the ceiling bounds.
-accepted: list[tuple[float, int]] = []
-worker = Worker(max_side=MAX_SIDE, max_jobs_per_process=JOBS_PER_PROCESS)
-last_request = time.monotonic()
-in_flight_uploads = 0
+class Backend:
+    store: JobStore
+    blobs: BlobStore
+    launcher: Launcher
 
 
 def _iso(t: float | None) -> str | None:
@@ -99,126 +70,111 @@ def _iso(t: float | None) -> str | None:
     return datetime.fromtimestamp(t, UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
-def _job_json(job: Job) -> dict:
-    position = None
-    if job.status == "queued":
-        waiting = sorted((j for j in jobs.values() if j.status == "queued"), key=lambda j: j.created_at)
-        position = next(i for i, j in enumerate(waiting, start=1) if j.id == job.id)
-    return {
-        "id": job.id,
-        "status": job.status,
-        "pages": job.pages,
-        "queue_position": position,
-        "created_at": _iso(job.created_at),
-        "started_at": _iso(job.started_at),
-        "finished_at": _iso(job.finished_at),
-        "expires_at": _iso(job.expires_at),
-        "page_seconds": [round(s, 2) for s in job.page_seconds] if job.page_seconds else None,
-        "error": job.error,
-        "musicxml_url": f"/v1/jobs/{job.id}/musicxml" if job.status == "done" else None,
-        "engine": {"name": worker.engine_name, "version": worker.engine_version},
-    }
+def _daily_limit() -> ApiError:
+    return ApiError(503, "daily_limit", "The sheet reader has read all it can for today. Try again tomorrow.")
 
 
-def _pages_today(now: float) -> int:
-    """Pages accepted in the last 24 hours. Forgets anything older."""
-    accepted[:] = [(t, n) for t, n in accepted if now - t < 24 * 3600]
-    return sum(n for _, n in accepted)
+def _monthly_limit() -> ApiError:
+    return ApiError(
+        503, "monthly_limit", "The sheet reader has read all it can for this month. Try again next month."
+    )
 
 
-def _discard_files(job: Job) -> None:
-    shutil.rmtree(job.workdir, ignore_errors=True)
+def _not_found() -> ApiError:
+    return ApiError(404, "job_not_found", "There's no such job. It may have expired.")
 
 
-async def _run_jobs() -> None:
-    try:
-        await asyncio.to_thread(worker.start)
-        log.info("recognition engine ready: %s %s", worker.engine_name, worker.engine_version)
-    except Exception:
-        log.exception("the recognition engine failed to start")
-    while True:
-        job_id = await queue.get()
-        job = jobs.get(job_id)
-        if job is None:
-            continue
-        job.status = "running"
-        job.started_at = time.time()
-        log.info("job %s started", job.short_id)
-        try:
-            outcome = await asyncio.to_thread(
-                worker.run, job.uploads, job.workdir, PAGE_TIMEOUT * job.pages
-            )
-        except Exception:
-            log.exception("job %s: the worker failed", job.short_id)
-            outcome = None
-        _discard_files(job)
-        job.finished_at = time.time()
-        job.expires_at = job.finished_at + JOB_TTL
-        if jobs.get(job_id) is not job:
-            log.info("job %s finished after it was deleted, result discarded", job.short_id)
-            continue
-        if outcome is not None and outcome.ok:
-            job.status, job.musicxml, job.page_seconds = "done", outcome.musicxml, outcome.page_seconds
-            log.info(
-                "job %s done in %.1f s, worker peak %.0f MB",
-                job.short_id,
-                job.finished_at - job.started_at,
-                outcome.peak_rss_mb or 0,
-            )
-        else:
-            code = outcome.error_code if outcome else "engine_error"
-            message = outcome.error_message if outcome else "Recognition failed unexpectedly."
-            job.status, job.error = "failed", {"code": code, "message": message}
-            where = outcome.where if outcome else None
-            log.info("job %s failed: %s%s", job.short_id, code, f" ({where})" if where else "")
+class Service:
+    """The rules, apart from HTTP: what a job may do and when it's swept away."""
 
+    def __init__(self, backend: Backend, s: Settings) -> None:
+        self.store, self.blobs, self.launcher, self.s = backend.store, backend.blobs, backend.launcher, s
 
-def _reap_once() -> bool:
-    now = time.time()
-    for job in list(jobs.values()):
+    def remove(self, job: Job, why: str) -> None:
+        self.store.delete(job.id)
+        self.blobs.delete_job(job.id)
+        log.info("job %s %s", job.short_id, why)
+
+    def review(self, job: Job, now: float) -> Job | None:
+        """Applies the clock to a job: expiry, abandoned uploads, and the deadline."""
         if job.expires_at is not None and job.expires_at <= now:
-            jobs.pop(job.id, None)
-            _discard_files(job)
-            log.info("job %s expired", job.short_id)
-    if (
-        IDLE_EXIT
-        and not jobs
-        and in_flight_uploads == 0
-        and time.monotonic() - last_request > IDLE_EXIT
-    ):
-        log.info("idle for %d s with no jobs, shutting down", IDLE_EXIT)
-        os.kill(os.getpid(), signal.SIGTERM)
-        return True
-    return False
+            self.remove(job, "expired")
+            return None
+        if job.status == "uploading" and job.created_at + self.s.uploading_ttl <= now:
+            self.remove(job, "removed, its pages never all arrived")
+            return None
+        if job.status in ACTIVE and job.deadline is not None and job.deadline <= now:
+            error = {"code": "timeout", "message": "Recognition took too long."}
+            if self.store.fail(job.id, error, now, self.s.job_ttl):
+                self.blobs.delete_job(job.id)
+                log.info("job %s failed: timeout (passed its deadline)", job.short_id)
+            return self.store.get(job.id)
+        return job
 
+    def find(self, job_id: str) -> Job:
+        job = self.store.get(job_id)
+        if job is not None:
+            job = self.review(job, time.time())
+        if job is None:
+            raise _not_found()
+        return job
 
-async def _reap() -> None:
-    while True:
-        await asyncio.sleep(15)
-        if _reap_once():
-            return
+    def sweep(self, now: float, look_for_orphans: bool = True) -> dict:
+        """Removes what has expired and fails what has passed its deadline."""
+        seen, removed, timed_out = set(), 0, 0
+        for job in self.store.all():
+            was = job.status
+            kept = self.review(job, now)
+            if kept is None:
+                removed += 1
+                continue
+            seen.add(job.id)
+            if was in ACTIVE and kept.status == "failed":
+                timed_out += 1
+        orphans = 0
+        if look_for_orphans or seen:
+            for job_id in self.blobs.job_ids(now - ORPHAN_AGE) - seen:
+                if self.store.get(job_id) is None:
+                    self.blobs.delete_job(job_id)
+                    orphans += 1
+        if removed or timed_out or orphans:
+            log.info("sweep: %d removed, %d timed out, %d orphans", removed, timed_out, orphans)
+        return {"jobs": len(seen), "removed": removed, "timed_out": timed_out, "orphans": orphans}
 
+    def check_waiting(self) -> None:
+        if self.s.max_waiting and sum(1 for j in self.store.all() if j.status == "queued") >= self.s.max_waiting:
+            raise ApiError(503, "queue_full", "Too many scans are waiting. Try again in a minute.")
 
-@contextlib.asynccontextmanager
-async def lifespan(_: FastAPI):
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    shutil.rmtree(WORK_DIR, ignore_errors=True)
-    WORK_DIR.mkdir(parents=True, mode=0o700, exist_ok=True)
-    if not TOKEN:
-        log.warning("OMR_TOKEN is unset, so anyone who can reach the service can use it")
-    tasks = [asyncio.create_task(_run_jobs()), asyncio.create_task(_reap())]
-    yield
-    for task in tasks:
-        task.cancel()
-    await asyncio.to_thread(worker.stop)
-    shutil.rmtree(WORK_DIR, ignore_errors=True)
+    def job_json(self, job: Job) -> dict:
+        position = None
+        if job.status == "queued" and self.launcher.name == "local":
+            waiting = sorted((j for j in self.store.all() if j.status == "queued"), key=lambda j: j.created_at)
+            position = next((i for i, j in enumerate(waiting, start=1) if j.id == job.id), None)
+        seconds = None
+        if job.status == "done":
+            seconds = [round(job.page_seconds.get(n, 0.0), 2) for n in range(1, job.pages + 1)]
+        return {
+            "id": job.id,
+            "status": job.status,
+            "pages": job.pages,
+            "queue_position": position,
+            "created_at": _iso(job.created_at),
+            "started_at": _iso(job.started_at),
+            "finished_at": _iso(job.finished_at),
+            "expires_at": _iso(job.expires_at),
+            "page_seconds": seconds,
+            "error": job.error,
+            "musicxml_url": f"/v1/jobs/{job.id}/musicxml" if job.status == "done" else None,
+            "engine": {"name": self.launcher.engine_name, "version": self.launcher.engine_version},
+        }
 
 
 class BodyLimit:
     """Rejects request bodies over the limit, whether or not they declare a length."""
 
-    def __init__(self, app: ASGIApp) -> None:
+    def __init__(self, app: ASGIApp, limit: int) -> None:
         self.app = app
+        self.limit = limit
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -226,8 +182,8 @@ class BodyLimit:
             return
         headers = dict(scope["headers"])
         declared = headers.get(b"content-length")
-        if declared is not None and declared.isdigit() and int(declared) > MAX_BODY_BYTES:
-            await _too_large()(scope, receive, send)
+        if declared is not None and declared.isdigit() and int(declared) > self.limit:
+            await self._too_large()(scope, receive, send)
             return
         seen = 0
 
@@ -236,214 +192,302 @@ class BodyLimit:
             message = await receive()
             if message["type"] == "http.request":
                 seen += len(message.get("body", b""))
-                if seen > MAX_BODY_BYTES:
-                    raise _too_large_error()
+                if seen > self.limit:
+                    raise self._error()
             return message
 
         await self.app(scope, counted, send)
 
-
-def _too_large_error() -> ApiError:
-    return ApiError(
-        413,
-        "request_too_large",
-        f"The upload is larger than {MAX_BODY_BYTES // (1024 * 1024)} MB in total.",
-    )
-
-
-def _too_large() -> JSONResponse:
-    e = _too_large_error()
-    return JSONResponse({"error": e.detail}, status_code=413)
-
-
-app = FastAPI(
-    title="Fiddling sheet reader",
-    lifespan=lifespan,
-    docs_url=None,
-    redoc_url=None,
-    openapi_url=None,
-)
-app.add_middleware(BodyLimit)
-
-
-@app.exception_handler(HTTPException)
-async def _http_error(_: Request, e: HTTPException) -> JSONResponse:
-    if isinstance(e.detail, dict):
-        body = e.detail
-    elif e.status_code == 404:
-        body = {"code": "not_found", "message": "There's nothing here."}
-    elif e.status_code == 405:
-        body = {"code": "method_not_allowed", "message": "That method isn't allowed here."}
-    else:
-        body = {"code": "http_error", "message": str(e.detail)}
-    return JSONResponse({"error": body}, status_code=e.status_code, headers=e.headers)
-
-
-def _authorise(request: Request) -> None:
-    global last_request
-    if TOKEN:
-        header = request.headers.get("authorization", "")
-        scheme, _, given = header.partition(" ")
-        if scheme.lower() != "bearer" or not hmac.compare_digest(given.strip(), TOKEN):
-            raise ApiError(401, "unauthorised", "A valid bearer token is required.")
-    last_request = time.monotonic()
-
-
-def _find(job_id: str) -> Job:
-    job = jobs.get(job_id)
-    if job is None:
-        raise ApiError(404, "job_not_found", "There's no such job. It may have expired.")
-    return job
-
-
-@app.get("/health")
-async def health() -> dict:
-    waiting = sum(1 for j in jobs.values() if j.status == "queued")
-    running = any(j.status == "running" for j in jobs.values())
-    return {
-        "status": "ok" if worker.ready else "starting",
-        "engine": {"name": worker.engine_name, "version": worker.engine_version},
-        "waiting_jobs": waiting,
-        "running": running,
-        "limits": {
-            "max_pages": MAX_PAGES,
-            "max_page_bytes": MAX_PAGE_BYTES,
-            "max_pixels": MAX_PIXELS,
-        },
-    }
-
-
-@app.get("/source")
-async def source() -> dict:
-    return {
-        "licence": "AGPL-3.0-or-later",
-        "reason": "The service runs homr, which is licensed under the AGPL.",
-        "source": SOURCE_URL or None,
-    }
-
-
-def _check_queue_limit() -> None:
-    if sum(1 for j in jobs.values() if j.status == "queued") >= MAX_WAITING:
-        raise ApiError(503, "queue_full", "Too many scans are waiting. Try again in a minute.")
-
-
-def _check_daily_limit(now: float, page_count: int) -> None:
-    if MAX_PAGES_PER_DAY and _pages_today(now) + page_count > MAX_PAGES_PER_DAY:
-        raise ApiError(
-            503, "daily_limit", "The sheet reader has read all it can for today. Try again tomorrow."
+    def _error(self) -> ApiError:
+        return ApiError(
+            413, "request_too_large", f"The request is larger than {self.limit // (1024 * 1024)} MB."
         )
 
+    def _too_large(self) -> JSONResponse:
+        return JSONResponse({"error": self._error().detail}, status_code=413)
 
-@app.post("/v1/jobs", status_code=202)
-async def create_job(request: Request, response: Response) -> dict:
-    global in_flight_uploads, last_request
-    _authorise(request)
-    in_flight_uploads += 1
-    job_id = secrets.token_urlsafe(16)
-    workdir = WORK_DIR / job_id
-    queued = False
-    try:
-        _check_queue_limit()
-        content_type = request.headers.get("content-type", "")
-        if not content_type.startswith("multipart/form-data"):
-            raise ApiError(
-                415, "expected_multipart", "Send the pages as multipart/form-data in fields named pages."
-            )
 
+def _parse_pages(body: object) -> list[dict]:
+    bad = ApiError(400, "bad_upload", 'Send JSON like {"pages": [{"bytes": 1234, "type": "image/jpeg"}]}.')
+    if not isinstance(body, dict) or not isinstance(body.get("pages"), list):
+        raise bad
+    pages = body["pages"]
+    for page in pages:
+        if not isinstance(page, dict) or not isinstance(page.get("type"), str):
+            raise bad
+        size = page.get("bytes")
+        if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+            raise bad
+    return pages
+
+
+def build_app(backend: Backend, s: Settings, lifespan=None) -> FastAPI:
+    service = Service(backend, s)
+    store, blobs, launcher = backend.store, backend.blobs, backend.launcher
+    app = FastAPI(
+        title="Fiddling sheet reader",
+        lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
+    # Uploads go straight to storage on AWS, so the largest body here is one page sent to
+    # the local server's own upload address.
+    app.add_middleware(BodyLimit, limit=s.max_page_bytes + 64 * 1024)
+    app.state.service = service
+
+    @app.exception_handler(HTTPException)
+    async def _http_error(_: Request, e: HTTPException) -> JSONResponse:
+        if isinstance(e.detail, dict):
+            body = e.detail
+        elif e.status_code == 404:
+            body = {"code": "not_found", "message": "There's nothing here."}
+        elif e.status_code == 405:
+            body = {"code": "method_not_allowed", "message": "That method isn't allowed here."}
+        else:
+            body = {"code": "http_error", "message": str(e.detail)}
+        return JSONResponse({"error": body}, status_code=e.status_code, headers=e.headers)
+
+    def authorise(request: Request) -> None:
+        if s.token:
+            header = request.headers.get("authorization", "")
+            scheme, _, given = header.partition(" ")
+            if scheme.lower() != "bearer" or not hmac.compare_digest(given.strip(), s.token):
+                raise ApiError(401, "unauthorised", "A valid bearer token is required.")
+
+    def retry_after(job: Job, response: Response) -> None:
+        if job.status in ("uploading", "queued", "running"):
+            response.headers["Retry-After"] = str(s.retry_after)
+
+    @app.get("/health")
+    async def health() -> dict:
+        jobs = store.all() if launcher.name == "local" else []
+        return {
+            "status": "ok" if launcher.ready else "starting",
+            "engine": {"name": launcher.engine_name, "version": launcher.engine_version},
+            "waiting_jobs": sum(1 for j in jobs if j.status == "queued"),
+            "running": any(j.status == "running" for j in jobs),
+            "limits": {
+                "max_pages": s.max_pages,
+                "max_page_bytes": s.max_page_bytes,
+                "max_pixels": s.max_pixels,
+            },
+        }
+
+    @app.get("/source")
+    async def source() -> dict:
+        return {
+            "licence": "AGPL-3.0-or-later",
+            "reason": "The service runs homr, which is licensed under the AGPL.",
+            "source": s.source_url or None,
+        }
+
+    @app.post("/v1/jobs", status_code=201)
+    async def create_job(request: Request, response: Response) -> dict:
+        authorise(request)
         try:
-            async with request.form(max_files=MAX_PAGES + 1, max_fields=MAX_PAGES + 5) as form:
-                files = [f for f in form.getlist("pages") if isinstance(f, UploadFile)]
-                if not files:
-                    raise ApiError(400, "no_pages", "Attach at least one page in a field named pages.")
-                if len(files) > MAX_PAGES:
+            body = await request.json()
+        except Exception:
+            body = None
+        try:
+            pages = _parse_pages(body)
+            if not pages:
+                raise ApiError(400, "no_pages", "Send at least one page.")
+            if len(pages) > s.max_pages:
+                raise ApiError(413, "too_many_pages", f"A job takes at most {s.max_pages} pages, not {len(pages)}.")
+            for number, page in enumerate(pages, start=1):
+                if page["type"] not in TYPES:
                     raise ApiError(
-                        413, "too_many_pages", f"A job takes at most {MAX_PAGES} pages, not {len(files)}."
+                        415, "unsupported_image",
+                        f"Page {number} is {page['type'][:40]}, and only JPEG and PNG are accepted.",
                     )
-                _check_daily_limit(time.time(), len(files))
-                workdir.mkdir(mode=0o700)
-                uploads = []
-                for number, upload in enumerate(files, start=1):
-                    data = await upload.read(MAX_PAGE_BYTES + 1)
-                    if len(data) > MAX_PAGE_BYTES:
-                        raise ApiError(
-                            413,
-                            "page_too_large",
-                            f"Page {number} is larger than {MAX_PAGE_BYTES // (1024 * 1024)} MB.",
-                        )
-                    try:
-                        extension = check_upload(data, number, MAX_PIXELS)
-                    except UploadProblem as p:
-                        status = {"unsupported_image": 415, "image_too_large": 413}.get(p.code, 422)
-                        raise ApiError(status, p.code, p.message) from None
-                    path = workdir / f"upload-{number:02d}.{extension}"
-                    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                    with os.fdopen(fd, "wb") as out:
-                        out.write(data)
-                    uploads.append(path)
+                if page["bytes"] > s.max_page_bytes:
+                    raise ApiError(
+                        413, "page_too_large",
+                        f"Page {number} is larger than {s.max_page_bytes // (1024 * 1024)} MB.",
+                    )
+            service.check_waiting()
+            # Say so now if the ceilings would refuse the start, before any page is sent.
+            # Nothing is charged until the start.
+            now = time.time()
+            today, this_month = store.usage(day_key(now), month_key(now))
+            if s.max_pages_per_day and today + len(pages) > s.max_pages_per_day:
+                raise _daily_limit()
+            _, reservations, _ = plan(len(pages), s)
+            if s.max_gb_seconds_per_month and this_month + sum(reservations) > s.max_gb_seconds_per_month:
+                raise _monthly_limit()
         except ApiError as e:
-            shutil.rmtree(workdir, ignore_errors=True)
-            log.info("rejected an upload: %s", e.detail["code"])
+            log.info("rejected a job: %s", e.detail["code"])
             raise
-        except Exception as e:
-            shutil.rmtree(workdir, ignore_errors=True)
-            if "Too many files" in str(e):
-                raise ApiError(413, "too_many_pages", f"A job takes at most {MAX_PAGES} pages.") from None
-            log.info("rejected an upload that couldn't be parsed")
-            raise ApiError(400, "bad_upload", "The upload couldn't be read as multipart/form-data.") from None
+        job = Job(
+            id=secrets.token_urlsafe(16),
+            page_bytes=[p["bytes"] for p in pages],
+            page_types=[p["type"] for p in pages],
+            created_at=now,
+            upload_expires_at=now + s.upload_seconds,
+            upload_key=secrets.token_urlsafe(24) if hasattr(blobs, "write") else None,
+        )
+        store.create(job)
+        log.info("job %s created with %d page(s)", job.short_id, job.pages)
+        base = str(request.base_url)
+        answer = service.job_json(job)
+        answer["uploads"] = [blobs.upload_target(job, n, base) for n in range(1, job.pages + 1)]
+        answer["upload_expires_at"] = _iso(job.upload_expires_at)
+        response.headers["Location"] = f"/v1/jobs/{job.id}"
+        retry_after(job, response)
+        return answer
 
-        # Re-check synchronously after all awaits so concurrent uploads cannot bypass limits.
-        now = time.time()
+    if hasattr(blobs, "write"):
+
+        @app.put("/v1/uploads/{job_id}/{page}")
+        async def upload_page(job_id: str, page: int, request: Request) -> Response:
+            # The per-job key in the query stands in for the bearer token, as a presigned
+            # URL does on AWS.
+            job = store.get(job_id)
+            given = request.query_params.get("key", "")
+            if job is None or not job.upload_key or not hmac.compare_digest(given, job.upload_key):
+                raise ApiError(403, "upload_refused", "This upload address isn't valid.")
+            if job.status != "uploading" or time.time() > job.upload_expires_at:
+                raise ApiError(403, "upload_refused", "This upload address has expired.")
+            if not 1 <= page <= job.pages:
+                raise ApiError(404, "not_found", "There's nothing here.")
+            if request.headers.get("content-type", "") != job.page_types[page - 1]:
+                raise ApiError(400, "bad_upload", f"Page {page} must be sent as {job.page_types[page - 1]}.")
+            data = await request.body()
+            if len(data) != job.page_bytes[page - 1]:
+                raise ApiError(
+                    400, "bad_upload",
+                    f"Page {page} is {len(data)} bytes, not the {job.page_bytes[page - 1]} declared.",
+                )
+            blobs.write(job_id, upload_name(page), data)  # type: ignore[attr-defined]
+            return Response(status_code=200)
+
+    @app.post("/v1/jobs/{job_id}/start", status_code=202)
+    async def start_job(job_id: str, request: Request, response: Response) -> dict:
+        authorise(request)
+        job = service.find(job_id)
+        if job.status != "uploading":
+            retry_after(job, response)
+            return service.job_json(job)
         try:
-            _check_queue_limit()
-            _check_daily_limit(now, len(uploads))
+            for number in range(1, job.pages + 1):
+                size = blobs.size(job_id, upload_name(number))
+                if size is None:
+                    raise ApiError(409, "bad_upload", f"Page {number} hasn't arrived.")
+                if size != job.page_bytes[number - 1]:
+                    raise ApiError(
+                        409, "bad_upload",
+                        f"Page {number} is {size} bytes, not the {job.page_bytes[number - 1]} declared.",
+                    )
+            service.check_waiting()
+            now = time.time()
+            lanes, reservations, longest = plan(job.pages, s)
+            deadline = None
+            if launcher.name != "local":
+                deadline = now + s.queue_room + longest + 30
+            charge = Charge(
+                day_key(now), job.pages, s.max_pages_per_day,
+                month_key(now), round(sum(reservations), 3), s.max_gb_seconds_per_month,
+            )
+            if charge.day_limit and charge.pages > charge.day_limit:
+                raise _daily_limit()
+            if charge.month_limit and charge.gb_seconds > charge.month_limit:
+                raise _monthly_limit()
+            result = store.start(job_id, lanes, deadline, charge)
+            if result == "daily_limit":
+                raise _daily_limit()
+            if result == "monthly_limit":
+                raise _monthly_limit()
         except ApiError as e:
-            shutil.rmtree(workdir, ignore_errors=True)
-            log.info("rejected an upload: %s", e.detail["code"])
+            log.info("job %s not started: %s", job.short_id, e.detail["code"])
             raise
+        if result == "started":
+            log.info("job %s started: %d page(s) in %d lane(s)", job.short_id, job.pages, lanes)
+            for lane in range(lanes):
+                try:
+                    size = len(lane_pages(job.pages, lanes, lane))
+                    launcher.launch(job_id, lane, size, charge.month, reservations[lane])
+                except Exception as e:
+                    log.info("job %s: lane %d couldn't be launched: %s", job.short_id, lane + 1, type(e).__name__)
+                    error = {"code": "engine_error", "message": "Recognition failed unexpectedly."}
+                    store.fail(job_id, error, time.time(), s.job_ttl)
+                    blobs.delete_job(job_id)
+                    break
+        job = service.find(job_id)
+        retry_after(job, response)
+        return service.job_json(job)
 
-        job = Job(id=job_id, pages=len(uploads), workdir=workdir, uploads=uploads, created_at=now)
-        jobs[job_id] = job
-        accepted.append((job.created_at, job.pages))
-        queue.put_nowait(job_id)
-        queued = True
-        log.info("job %s queued with %d page(s)", job.short_id, job.pages)
-        response.headers["Location"] = f"/v1/jobs/{job_id}"
-        return _job_json(job)
-    finally:
-        if not queued:
-            shutil.rmtree(workdir, ignore_errors=True)
-        in_flight_uploads -= 1
-        last_request = time.monotonic()
+    @app.get("/v1/jobs/{job_id}")
+    async def get_job(job_id: str, request: Request, response: Response) -> dict:
+        authorise(request)
+        job = service.find(job_id)
+        retry_after(job, response)
+        return service.job_json(job)
+
+    @app.get("/v1/jobs/{job_id}/musicxml")
+    async def get_musicxml(job_id: str, request: Request) -> Response:
+        authorise(request)
+        job = service.find(job_id)
+        if job.status == "failed":
+            raise ApiError(409, "job_failed", "This job failed, so there's no score.")
+        musicxml = blobs.get_text(job_id, SCORE) if job.status == "done" else None
+        if musicxml is None:
+            raise ApiError(409, "not_ready", "The score isn't ready yet.")
+        return Response(musicxml, media_type="application/vnd.recordare.musicxml+xml")
+
+    @app.delete("/v1/jobs/{job_id}", status_code=204)
+    async def delete_job(job_id: str, request: Request) -> Response:
+        authorise(request)
+        job = service.find(job_id)
+        # A lane still reading stops at its next page and throws away what it read.
+        service.remove(job, "deleted")
+        return Response(status_code=204)
+
+    return app
 
 
-@app.get("/v1/jobs/{job_id}")
-async def get_job(job_id: str, request: Request, response: Response) -> dict:
-    _authorise(request)
-    job = _find(job_id)
-    if job.status in ("queued", "running"):
-        response.headers["Retry-After"] = "2"
-    return _job_json(job)
+def _local_app(s: Settings) -> FastAPI:
+    from app.local import DiskBlobs, LocalLauncher, MemoryJobs
+    from app.worker import Worker
+
+    store = MemoryJobs()
+    blobs = DiskBlobs(s.work_dir / "jobs")
+    reader = Worker(
+        max_side=s.max_side, max_pages_per_process=s.pages_per_process,
+        max_pixels=s.max_pixels, max_child_mb=s.child_max_mb,
+    )
+    launcher = LocalLauncher(store, blobs, reader, s)
+
+    @contextlib.asynccontextmanager
+    async def lifespan(app: FastAPI):
+        logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+        shutil.rmtree(s.work_dir, ignore_errors=True)
+        s.work_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+        if not s.token:
+            log.warning("OMR_TOKEN is unset, so anyone who can reach the service can use it")
+
+        async def sweep_forever() -> None:
+            while True:
+                await asyncio.sleep(s.sweep_seconds)
+                try:
+                    app.state.service.sweep(time.time())
+                except Exception:
+                    log.exception("the sweep failed")
+
+        tasks = [asyncio.create_task(launcher.run_forever()), asyncio.create_task(sweep_forever())]
+        yield
+        for task in tasks:
+            task.cancel()
+        await asyncio.to_thread(reader.stop)
+        shutil.rmtree(s.work_dir, ignore_errors=True)
+
+    return build_app(Backend(store, blobs, launcher), s, lifespan)
 
 
-@app.get("/v1/jobs/{job_id}/musicxml")
-async def get_musicxml(job_id: str, request: Request) -> Response:
-    _authorise(request)
-    job = _find(job_id)
-    if job.status == "failed":
-        raise ApiError(409, "job_failed", "This job failed, so there's no score.")
-    if job.status != "done" or job.musicxml is None:
-        raise ApiError(409, "not_ready", "The score isn't ready yet.")
-    return Response(job.musicxml, media_type="application/vnd.recordare.musicxml+xml")
+def make_app(s: Settings | None = None) -> FastAPI:
+    s = s or Settings.from_env()
+    if s.backend == "aws":
+        from app.aws import aws_backend
 
-
-@app.delete("/v1/jobs/{job_id}", status_code=204)
-async def delete_job(job_id: str, request: Request) -> Response:
-    _authorise(request)
-    job = _find(job_id)
-    jobs.pop(job_id, None)
-    # A running job's files go when the worker lets go of them.
-    if job.status != "running":
-        _discard_files(job)
-    job.musicxml = None
-    log.info("job %s deleted", job.short_id)
-    return Response(status_code=204)
+        return build_app(aws_backend(s), s)
+    return _local_app(s)

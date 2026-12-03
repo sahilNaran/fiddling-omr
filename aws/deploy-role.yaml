@@ -1,0 +1,161 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# The role GitHub Actions assumes to deploy the reader, through OIDC. Deployed once, by
+# hand, in the region of your choice (IAM is global):
+#
+#   aws cloudformation deploy --stack-name fiddling-reader-deploy-role \
+#     --template-file aws/deploy-role.yaml --capabilities CAPABILITY_NAMED_IAM \
+#     --parameter-overrides OidcProviderArn=arn:aws:iam::ACCOUNT:oidc-provider/token.actions.githubusercontent.com \
+#     --tags project=fiddling
+#
+# Only pushes to main in the public repository can assume it, and it can touch only
+# resources whose names start with fiddling-reader. Every role it creates must carry the
+# boundary policy below, so it can't make a role more powerful than the reader needs.
+# It can't re-arm a tripped breaker: that stays a person's decision.
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Fiddling sheet reader, deploy role for GitHub Actions
+
+Parameters:
+  OidcProviderArn:
+    Type: String
+    Description: The account's existing GitHub OIDC provider.
+  Repository:
+    Type: String
+    Default: sahilNaran/fiddling-omr
+
+Resources:
+  Boundary:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: fiddling-reader-boundary
+      Description: The most any sheet reader function may do.
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: [logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents]
+            Resource: !Sub "arn:${AWS::Partition}:logs:*:${AWS::AccountId}:log-group:/aws/lambda/fiddling-reader-*"
+          - Effect: Allow
+            Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:DeleteItem, dynamodb:Scan]
+            Resource: !Sub "arn:${AWS::Partition}:dynamodb:*:${AWS::AccountId}:table/fiddling-reader*"
+          - Effect: Allow
+            Action: [s3:PutObject, s3:GetObject, s3:DeleteObject, s3:ListBucket]
+            Resource:
+              - !Sub "arn:${AWS::Partition}:s3:::fiddling-reader-*"
+              - !Sub "arn:${AWS::Partition}:s3:::fiddling-reader-*/*"
+          - Effect: Allow
+            Action: [lambda:InvokeFunction, lambda:PutFunctionConcurrency]
+            Resource: !Sub "arn:${AWS::Partition}:lambda:*:${AWS::AccountId}:function:fiddling-reader-*"
+
+  DeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: fiddling-reader-deploy
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Ref OidcProviderArn
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: !Sub "repo:${Repository}:ref:refs/heads/main"
+      Policies:
+        - PolicyName: deploy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: Stacks
+                Effect: Allow
+                Action: cloudformation:*
+                Resource: !Sub "arn:${AWS::Partition}:cloudformation:*:${AWS::AccountId}:stack/fiddling-reader*/*"
+              - Sid: Templates
+                Effect: Allow
+                Action: [cloudformation:ValidateTemplate, cloudformation:GetTemplateSummary]
+                Resource: "*"
+              - Sid: RegistryLogin
+                Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Sid: Registry
+                Effect: Allow
+                Action: ecr:*
+                Resource: !Sub "arn:${AWS::Partition}:ecr:*:${AWS::AccountId}:repository/fiddling-reader*"
+              - Sid: Functions
+                Effect: Allow
+                Action: lambda:*
+                Resource: !Sub "arn:${AWS::Partition}:lambda:*:${AWS::AccountId}:function:fiddling-reader-*"
+              - Sid: Storage
+                Effect: Allow
+                Action: [dynamodb:*, s3:*]
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:dynamodb:*:${AWS::AccountId}:table/fiddling-reader*"
+                  - !Sub "arn:${AWS::Partition}:s3:::fiddling-reader-*"
+                  - !Sub "arn:${AWS::Partition}:s3:::fiddling-reader-*/*"
+              - Sid: Schedule
+                Effect: Allow
+                Action: events:*
+                Resource: !Sub "arn:${AWS::Partition}:events:*:${AWS::AccountId}:rule/fiddling-reader-*"
+              - Sid: Breaker
+                Effect: Allow
+                Action: [sns:*, cloudwatch:*]
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:sns:*:${AWS::AccountId}:fiddling-reader-*"
+                  - !Sub "arn:${AWS::Partition}:cloudwatch:*:${AWS::AccountId}:alarm:fiddling-reader-*"
+              - Sid: Logs
+                Effect: Allow
+                Action: logs:*
+                Resource: !Sub "arn:${AWS::Partition}:logs:*:${AWS::AccountId}:log-group:/aws/lambda/fiddling-reader-*"
+              - Sid: Lookups
+                Effect: Allow
+                Action: [logs:DescribeLogGroups, cloudwatch:DescribeAlarms, sns:ListTopics, lambda:GetAccountSettings]
+                Resource: "*"
+              - Sid: RolesWithTheBoundary
+                Effect: Allow
+                Action: [iam:CreateRole, iam:PutRolePolicy, iam:AttachRolePolicy, iam:DetachRolePolicy,
+                         iam:PutRolePermissionsBoundary]
+                Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/fiddling-reader-*"
+                Condition:
+                  StringEquals:
+                    iam:PermissionsBoundary: !Ref Boundary
+              - Sid: Roles
+                Effect: Allow
+                Action: [iam:GetRole, iam:GetRolePolicy, iam:DeleteRole, iam:DeleteRolePolicy, iam:TagRole,
+                         iam:UntagRole, iam:ListRolePolicies, iam:ListAttachedRolePolicies, iam:ListRoleTags,
+                         iam:UpdateRole, iam:UpdateAssumeRolePolicy]
+                Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/fiddling-reader-*"
+              - Sid: PassRoles
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/fiddling-reader-*"
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: lambda.amazonaws.com
+              - Sid: FindTheBoundary
+                Effect: Allow
+                Action: iam:GetPolicy
+                Resource: !Ref Boundary
+              - Sid: NotItself
+                Effect: Deny
+                Action: iam:*
+                Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/fiddling-reader-deploy"
+              - Sid: KeepTheBoundary
+                Effect: Deny
+                Action: iam:DeleteRolePermissionsBoundary
+                Resource: "*"
+              - Sid: NeverRearm
+                Effect: Deny
+                Action: [lambda:DeleteFunctionConcurrency, lambda:PutFunctionConcurrency]
+                Resource: "*"
+      Tags:
+        - Key: project
+          Value: fiddling
+
+Outputs:
+  RoleArn:
+    Description: Store this as the repository secret AWS_DEPLOY_ROLE_ARN.
+    Value: !GetAtt DeployRole.Arn
+  BoundaryArn:
+    Value: !Ref Boundary

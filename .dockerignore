@@ -2,6 +2,8 @@ testdata/
 results/
 results-*.log
 tools/
+tests/
+aws/
 __pycache__/
 *.pyc
 .venv/

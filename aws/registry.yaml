@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# The sheet reader's image registry: one ECR repository, named after the reader.
+# Deployed by deploy.sh as the stack NAME-registry, ahead of the reader itself.
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Fiddling sheet reader, image registry
+
+Parameters:
+  Name:
+    Type: String
+    Description: The reader's name, which every resource name starts with.
+    AllowedPattern: "^fiddling-reader[a-z0-9-]*$"
+
+Resources:
+  Repository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Ref Name
+      EmptyOnDelete: true
+      ImageTagMutability: MUTABLE
+      ImageScanningConfiguration:
+        ScanOnPush: false
+      # Storage is the only thing that costs at rest, so keep just the newest two images:
+      # the one running and the one before it.
+      LifecyclePolicy:
+        LifecyclePolicyText: >-
+          {"rules": [{"rulePriority": 1, "description": "Keep the newest two images",
+          "selection": {"tagStatus": "any", "countType": "imageCountMoreThan", "countNumber": 2},
+          "action": {"type": "expire"}}]}
+      # Lets the reader's own functions pull the image, and nothing else.
+      RepositoryPolicyText:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: ReaderFunctionsPull
+            Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action:
+              - ecr:BatchGetImage
+              - ecr:GetDownloadUrlForLayer
+            Condition:
+              StringLike:
+                aws:sourceArn: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${Name}-*"
+      Tags:
+        - Key: project
+          Value: fiddling
+
+Outputs:
+  RepositoryUri:
+    Value: !GetAtt Repository.RepositoryUri

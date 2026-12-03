@@ -1,15 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Unit and ASGI tests for homr_fixes, Worker lifecycle, and main API concurrency/reaping."""
+"""Unit tests for homr_fixes and the worker's child process. The API is in test_api.py."""
 
 from __future__ import annotations
 
-import asyncio
-import io
-import os
-import shutil
-import signal
 import sys
-import time
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -19,17 +13,7 @@ SERVICE_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SERVICE_ROOT))
 
 from app import homr_fixes
-from app.worker import Worker
-
-try:
-    import httpx
-    from app import main
-    from PIL import Image
-    from starlette.datastructures import UploadFile
-
-    HAS_WEB_DEPS = True
-except ModuleNotFoundError:
-    HAS_WEB_DEPS = False
+from app.worker import Outcome, Worker
 
 
 def _score(measures_xml: str) -> str:
@@ -41,12 +25,6 @@ def _score(measures_xml: str) -> str:
         "</part>"
         "</score-partwise>"
     )
-
-
-def _valid_png_bytes(width: int = 320, height: int = 320) -> bytes:
-    buf = io.BytesIO()
-    Image.new("RGB", (width, height), color=(255, 255, 255)).save(buf, format="PNG")
-    return buf.getvalue()
 
 
 class HomrFixesTests(unittest.TestCase):
@@ -241,7 +219,7 @@ class WorkerLifecycleTests(unittest.TestCase):
         fake_ctx.Pipe.return_value = (parent, child)
         fake_ctx.Process.return_value = proc
 
-        worker = Worker(max_side=4032, max_jobs_per_process=50, startup_timeout=1)
+        worker = Worker(max_side=4032, max_pages_per_process=50, startup_timeout=1)
         worker.ready = True
         with mock.patch("app.worker._ctx", fake_ctx), self.assertRaises(RuntimeError):
             worker.start()
@@ -257,12 +235,12 @@ class WorkerLifecycleTests(unittest.TestCase):
     def test_run_timeout_cleans_up_conn_proc_and_ready(self) -> None:
         conn = _FakeConn(poll_result=False)
         proc = _FakeProc(alive=True)
-        worker = Worker(max_side=4032, max_jobs_per_process=50)
+        worker = Worker(max_side=4032, max_pages_per_process=50)
         worker._conn = conn  # type: ignore[assignment]
         worker._proc = proc  # type: ignore[assignment]
         worker.ready = True
 
-        outcome = worker.run([Path("p1.jpg")], Path("work"), timeout=0.01)
+        outcome = worker.read(Path("p1.png"), 1, timeout=0.01)
 
         self.assertFalse(outcome.ok)
         self.assertEqual(outcome.error_code, "timeout")
@@ -276,12 +254,12 @@ class WorkerLifecycleTests(unittest.TestCase):
     def test_run_eoferror_cleans_up_conn_proc_and_ready(self) -> None:
         conn = _FakeConn(poll_result=True, recv_error=EOFError())
         proc = _FakeProc(alive=True)
-        worker = Worker(max_side=4032, max_jobs_per_process=50)
+        worker = Worker(max_side=4032, max_pages_per_process=50)
         worker._conn = conn  # type: ignore[assignment]
         worker._proc = proc  # type: ignore[assignment]
         worker.ready = True
 
-        outcome = worker.run([Path("p1.jpg")], Path("work"), timeout=1.0)
+        outcome = worker.read(Path("p1.png"), 1, timeout=1.0)
 
         self.assertFalse(outcome.ok)
         self.assertEqual(outcome.error_code, "engine_crashed")
@@ -294,7 +272,7 @@ class WorkerLifecycleTests(unittest.TestCase):
     def test_stop_closes_conn_and_clears_state(self) -> None:
         conn = _FakeConn()
         proc = _FakeProc(alive=False)
-        worker = Worker(max_side=4032, max_jobs_per_process=50)
+        worker = Worker(max_side=4032, max_pages_per_process=50)
         worker._conn = conn  # type: ignore[assignment]
         worker._proc = proc  # type: ignore[assignment]
         worker.ready = True
@@ -308,209 +286,40 @@ class WorkerLifecycleTests(unittest.TestCase):
         self.assertIsNone(worker._proc)
         self.assertFalse(worker.ready)
 
+    def _running(self, worker: Worker, outcome) -> _FakeProc:
+        conn = _FakeConn(poll_result=True, recv_value=outcome)
+        proc = _FakeProc(alive=True)
+        worker._conn = conn  # type: ignore[assignment]
+        worker._proc = proc  # type: ignore[assignment]
+        worker.ready = True
+        return proc
 
-@unittest.skipUnless(HAS_WEB_DEPS, "fastapi/httpx/PIL not installed")
-class MainApiTests(unittest.IsolatedAsyncioTestCase):
-    async def asyncSetUp(self) -> None:
-        self._workdir = SERVICE_ROOT / ".test-work-omr"
-        shutil.rmtree(self._workdir, ignore_errors=True)
-        self._workdir.mkdir(parents=True, exist_ok=True)
-        self._png = _valid_png_bytes()
+    def test_child_restarts_once_its_memory_passes_the_threshold(self) -> None:
+        worker = Worker(max_side=4032, max_pages_per_process=50, max_child_mb=2300)
+        self._running(worker, Outcome(True, musicxml="<x/>", seconds=1.0, peak_rss_mb=2100))
+        self.assertTrue(worker.read(Path("p1.png"), 1, timeout=5).ok)
+        self.assertIsNotNone(worker._proc, "under the threshold the child stays")
+        proc = self._running(worker, Outcome(True, musicxml="<x/>", seconds=1.0, peak_rss_mb=2400))
+        self.assertTrue(worker.read(Path("p2.png"), 2, timeout=5).ok)
+        self.assertIsNone(worker._proc, "over it, the child is stopped so the next page starts afresh")
+        self.assertEqual(worker.restarts, 1)
+        self.assertTrue(proc.joined_with)
 
-        self._orig = {
-            "TOKEN": main.TOKEN,
-            "MAX_WAITING": main.MAX_WAITING,
-            "MAX_PAGES_PER_DAY": main.MAX_PAGES_PER_DAY,
-            "IDLE_EXIT": main.IDLE_EXIT,
-            "WORK_DIR": main.WORK_DIR,
-            "last_request": main.last_request,
-            "in_flight_uploads": main.in_flight_uploads,
-        }
-        main.jobs.clear()
-        main.accepted.clear()
-        while not main.queue.empty():
-            main.queue.get_nowait()
-        main.WORK_DIR = self._workdir
-        main.TOKEN = "secret-token"
-        main.MAX_WAITING = 20
-        main.MAX_PAGES_PER_DAY = 0
-        main.IDLE_EXIT = 0
-        main.in_flight_uploads = 0
-        main.last_request = time.monotonic()
+    def test_child_restarts_after_its_page_allowance(self) -> None:
+        worker = Worker(max_side=4032, max_pages_per_process=2)
+        self._running(worker, Outcome(True, musicxml="<x/>", seconds=1.0, peak_rss_mb=500))
+        worker._pages_read = 0
+        worker.read(Path("p1.png"), 1, timeout=5)
+        self.assertIsNotNone(worker._proc)
+        worker.read(Path("p2.png"), 2, timeout=5)
+        self.assertIsNone(worker._proc)
+        self.assertEqual(worker.restarts, 1)
 
-    async def asyncTearDown(self) -> None:
-        main.jobs.clear()
-        main.accepted.clear()
-        while not main.queue.empty():
-            main.queue.get_nowait()
-        for k, v in self._orig.items():
-            setattr(main, k, v)
-        shutil.rmtree(self._workdir, ignore_errors=True)
-
-    async def test_toctou_max_waiting_concurrency(self) -> None:
-        main.MAX_WAITING = 1
-        orig_read = UploadFile.read
-        reached = 0
-        all_entered = asyncio.Event()
-
-        async def slow_read(upload_self: UploadFile, size: int = -1) -> bytes:
-            nonlocal reached
-            reached += 1
-            if reached == 3:
-                all_entered.set()
-            await asyncio.wait_for(all_entered.wait(), timeout=2.0)
-            return await orig_read(upload_self, size)
-
-        transport = httpx.ASGITransport(app=main.app)
-        headers = {"Authorization": "Bearer secret-token"}
-        with mock.patch.object(UploadFile, "read", slow_read):
-            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-                responses = await asyncio.gather(
-                    *(
-                        client.post(
-                            "/v1/jobs",
-                            headers=headers,
-                            files=[("pages", ("p1.png", self._png, "image/png"))],
-                        )
-                        for _ in range(3)
-                    )
-                )
-
-        statuses = sorted(r.status_code for r in responses)
-        self.assertEqual(statuses, [202, 503, 503])
-        rejected_codes = [r.json()["error"]["code"] for r in responses if r.status_code == 503]
-        self.assertEqual(rejected_codes, ["queue_full", "queue_full"])
-        self.assertEqual(len(main.jobs), 1)
-        self.assertEqual(main.in_flight_uploads, 0)
-        # Only the single accepted job's workdir should remain on disk.
-        remaining_dirs = list(self._workdir.iterdir())
-        self.assertEqual(len(remaining_dirs), 1)
-
-    async def test_toctou_max_pages_per_day_concurrency(self) -> None:
-        main.MAX_WAITING = 10
-        main.MAX_PAGES_PER_DAY = 2
-        orig_read = UploadFile.read
-        reached = 0
-        all_entered = asyncio.Event()
-
-        async def slow_read(upload_self: UploadFile, size: int = -1) -> bytes:
-            nonlocal reached
-            reached += 1
-            if reached == 3:
-                all_entered.set()
-            await asyncio.wait_for(all_entered.wait(), timeout=2.0)
-            return await orig_read(upload_self, size)
-
-        transport = httpx.ASGITransport(app=main.app)
-        headers = {"Authorization": "Bearer secret-token"}
-        with mock.patch.object(UploadFile, "read", slow_read):
-            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-                responses = await asyncio.gather(
-                    *(
-                        client.post(
-                            "/v1/jobs",
-                            headers=headers,
-                            files=[
-                                ("pages", ("p1.png", self._png, "image/png")),
-                                ("pages", ("p2.png", self._png, "image/png")),
-                            ],
-                        )
-                        for _ in range(3)
-                    )
-                )
-
-        statuses = sorted(r.status_code for r in responses)
-        self.assertEqual(statuses, [202, 503, 503])
-        rejected_codes = [r.json()["error"]["code"] for r in responses if r.status_code == 503]
-        self.assertEqual(rejected_codes, ["daily_limit", "daily_limit"])
-        self.assertEqual(len(main.jobs), 1)
-        self.assertEqual(main._pages_today(time.time()), 2)
-        self.assertEqual(len(list(self._workdir.iterdir())), 1)
-
-    async def test_unauthenticated_requests_do_not_refresh_last_request(self) -> None:
-        # A moment well before now on the monotonic clock, which a fresh machine starts near
-        # zero, so an authenticated request's stamp is always later.
-        sentinel = time.monotonic() - 1000.0
-        main.last_request = sentinel
-        transport = httpx.ASGITransport(app=main.app)
-
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            r1 = await client.get("/health")
-            self.assertEqual(r1.status_code, 200)
-            r2 = await client.get("/source")
-            self.assertEqual(r2.status_code, 200)
-            r3 = await client.get("/wp-login.php")
-            self.assertEqual(r3.status_code, 404)
-            r4 = await client.post("/v1/jobs")
-            self.assertEqual(r4.status_code, 401)
-            r5 = await client.post("/v1/jobs", headers={"Authorization": "Bearer wrong"})
-            self.assertEqual(r5.status_code, 401)
-            r6 = await client.get("/v1/jobs/nonexistent")
-            self.assertEqual(r6.status_code, 401)
-            r7 = await client.post(
-                "/v1/jobs", headers={"Content-Length": str(main.MAX_BODY_BYTES + 1)}
-            )
-            self.assertEqual(r7.status_code, 413)
-
-            self.assertEqual(main.last_request, sentinel)
-            self.assertEqual(main.in_flight_uploads, 0)
-
-            r8 = await client.get(
-                "/v1/jobs/nonexistent", headers={"Authorization": "Bearer secret-token"}
-            )
-            self.assertEqual(r8.status_code, 404)
-            self.assertGreater(main.last_request, sentinel)
-
-    async def test_in_flight_upload_blocks_reap_idle_exit_and_refreshes_last_request(self) -> None:
-        main.IDLE_EXIT = 1
-        main.last_request = time.monotonic() - 100
-        orig_read = UploadFile.read
-        in_upload = asyncio.Event()
-        release_upload = asyncio.Event()
-
-        async def paused_read(upload_self: UploadFile, size: int = -1) -> bytes:
-            in_upload.set()
-            await asyncio.wait_for(release_upload.wait(), timeout=2.0)
-            return await orig_read(upload_self, size)
-
-        transport = httpx.ASGITransport(app=main.app)
-        headers = {"Authorization": "Bearer secret-token"}
-        with (
-            mock.patch.object(UploadFile, "read", paused_read),
-            mock.patch("app.main.os.kill") as kill_mock,
-        ):
-            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-                # Send an invalid (non-image) upload so jobs remains empty after it finishes,
-                # allowing us to verify both in-flight blocking and last_request refresh in finally.
-                task = asyncio.create_task(
-                    client.post(
-                        "/v1/jobs",
-                        headers=headers,
-                        files=[("pages", ("bad.txt", b"not-an-image", "text/plain"))],
-                    )
-                )
-                await asyncio.wait_for(in_upload.wait(), timeout=2.0)
-                self.assertEqual(main.in_flight_uploads, 1)
-
-                # Even if last_request is well past IDLE_EXIT, reap must NOT exit mid-upload.
-                main.last_request = time.monotonic() - 100
-                self.assertFalse(main._reap_once())
-                kill_mock.assert_not_called()
-
-                release_upload.set()
-                resp = await task
-                self.assertEqual(resp.status_code, 415)
-                self.assertEqual(main.in_flight_uploads, 0)
-
-                # Right after the upload finishes, last_request was refreshed in finally so reap
-                # still does not immediately exit.
-                self.assertFalse(main._reap_once())
-                kill_mock.assert_not_called()
-
-                # Once genuinely idle with no jobs and no in-flight uploads, reap triggers SIGTERM.
-                main.last_request = time.monotonic() - 100
-                self.assertTrue(main._reap_once())
-                kill_mock.assert_called_once_with(os.getpid(), signal.SIGTERM)
+    def test_prepare_doesnt_count_as_a_page(self) -> None:
+        worker = Worker(max_side=4032, max_pages_per_process=1)
+        self._running(worker, Outcome(True, seconds=0.1, peak_rss_mb=100))
+        worker.prepare(Path("u"), Path("p.png"), 1, timeout=5)
+        self.assertIsNotNone(worker._proc)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,588 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# The sheet reader on AWS Lambda. Nothing here runs at rest: two functions from one
+# image (the API behind a function URL, and the worker it invokes once per lane), a
+# DynamoDB table, an S3 bucket, a sweep every few minutes, and a breaker that stops both
+# functions if they're invoked far more than real use could explain.
+#
+# Deploy with deploy.sh, which builds and pushes the image and passes its digest.
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Fiddling sheet reader on Lambda
+
+Parameters:
+  ImageUri:
+    Type: String
+    Description: The image, by digest (repository@sha256:...).
+  Token:
+    Type: String
+    NoEcho: true
+    MinLength: 16
+    Description: The bearer token the app sends.
+  SourceUrl:
+    Type: String
+    Default: https://github.com/sahilNaran/fiddling-omr
+  WorkerMemory:
+    Type: Number
+    Default: 3008
+    MinValue: 2048
+    MaxValue: 10240
+    Description: The worker's memory in MB. Lambda gives about one vCPU for each 1,769 MB.
+  WorkerTimeout:
+    Type: Number
+    Default: 900
+    MaxValue: 900
+  WorkersPerJob:
+    Type: Number
+    Default: 4
+    MinValue: 1
+    Description: The most invocations reading one job's pages at once.
+  MaxPages:
+    Type: Number
+    Default: 10
+  PageTimeout:
+    Type: Number
+    Default: 180
+    Description: Seconds a page may take. A dense real page took 55 s cold at 3,008 MB.
+  MaxPagesPerDay:
+    Type: Number
+    Default: 60
+    Description: Pages a UTC day. 0 means no ceiling.
+  MaxGbSecondsPerMonth:
+    Type: Number
+    Default: 350000
+    Description: The worker's compute a UTC month, in the unit Lambda bills. 0 means no ceiling.
+  JobTtl:
+    Type: Number
+    Default: 420
+    Description: Seconds a finished job is kept. With the sweep, a score is gone within ten minutes.
+  SweepMinutes:
+    Type: Number
+    Default: 3
+    MinValue: 2
+  MaxEventAge:
+    Type: Number
+    Default: 300
+    MinValue: 60
+    Description: How long a lane may wait in Lambda's queue before it's dropped, never retried.
+  # Measured at 3,008 MB: the reading process grows by up to about 400 MB a page in a
+  # reused sandbox, and the handler holds about 330 MB more. Checked after each page, a
+  # 2,000 MB threshold keeps the sandbox under about 2,800 MB.
+  ChildMaxMb:
+    Type: Number
+    Default: 2000
+    Description: Restart the reading process after a page once its peak memory passes this.
+  PagesPerProcess:
+    Type: Number
+    Default: 6
+    Description: Restart the reading process after this many pages.
+  ApiAlarmInvocations:
+    Type: Number
+    Default: 3000
+    Description: The breaker trips if the API is invoked more than this in 5 minutes.
+  WorkerAlarmInvocations:
+    Type: Number
+    Default: 150
+    Description: The breaker trips if the worker is invoked more than this in an hour.
+  PermissionsBoundary:
+    Type: String
+    Default: ""
+    Description: A permissions boundary for the roles here (deploy-role.yaml makes one), or empty.
+
+Conditions:
+  HasBoundary: !Not [!Equals [!Ref PermissionsBoundary, ""]]
+
+Resources:
+  # ------------------------------------------------------------------ storage
+
+  Table:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Ref AWS::StackName
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: pk
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+      # The last backstop: the sweep removes jobs long before this does.
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+      Tags:
+        - Key: project
+          Value: fiddling
+
+  Bucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      # Bucket names are global, so add a piece of the stack's id.
+      BucketName: !Join
+        - "-"
+        - - !Ref AWS::StackName
+          - !Select [0, !Split ["-", !Select [2, !Split ["/", !Ref AWS::StackId]]]]
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      # The last backstop: workers delete as they go, and the sweep catches the rest.
+      LifecycleConfiguration:
+        Rules:
+          - Id: backstop
+            Status: Enabled
+            ExpirationInDays: 1
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
+      Tags:
+        - Key: project
+          Value: fiddling
+
+  BucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref Bucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: HttpsOnly
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource:
+              - !GetAtt Bucket.Arn
+              - !Sub "${Bucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+  # ------------------------------------------------------------------ logs
+
+  ApiLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-api"
+      RetentionInDays: 14
+      Tags:
+        - Key: project
+          Value: fiddling
+
+  WorkerLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-worker"
+      RetentionInDays: 14
+      Tags:
+        - Key: project
+          Value: fiddling
+
+  BreakerLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-breaker"
+      RetentionInDays: 14
+      Tags:
+        - Key: project
+          Value: fiddling
+
+  # ------------------------------------------------------------------ roles
+
+  ApiRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${AWS::StackName}-api"
+      PermissionsBoundary: !If [HasBoundary, !Ref PermissionsBoundary, !Ref AWS::NoValue]
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: api
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub "${ApiLogs.Arn}"
+              - Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:DeleteItem, dynamodb:Scan]
+                Resource: !GetAtt Table.Arn
+              # PutObject is what the presigned upload addresses are signed with.
+              - Effect: Allow
+                Action: [s3:PutObject, s3:GetObject, s3:DeleteObject]
+                Resource: !Sub "${Bucket.Arn}/jobs/*"
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt Bucket.Arn
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-worker"
+      Tags:
+        - Key: project
+          Value: fiddling
+
+  WorkerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${AWS::StackName}-worker"
+      PermissionsBoundary: !If [HasBoundary, !Ref PermissionsBoundary, !Ref AWS::NoValue]
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: worker
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub "${WorkerLogs.Arn}"
+              - Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:UpdateItem]
+                Resource: !GetAtt Table.Arn
+              - Effect: Allow
+                Action: [s3:PutObject, s3:GetObject, s3:DeleteObject]
+                Resource: !Sub "${Bucket.Arn}/jobs/*"
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt Bucket.Arn
+      Tags:
+        - Key: project
+          Value: fiddling
+
+  BreakerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${AWS::StackName}-breaker"
+      PermissionsBoundary: !If [HasBoundary, !Ref PermissionsBoundary, !Ref AWS::NoValue]
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: breaker
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub "${BreakerLogs.Arn}"
+              # Once tripped, the sweep can't run either, so the breaker clears the files.
+              - Effect: Allow
+                Action: s3:DeleteObject
+                Resource: !Sub "${Bucket.Arn}/jobs/*"
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt Bucket.Arn
+              - Effect: Allow
+                Action: lambda:PutFunctionConcurrency
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-api"
+                  - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-worker"
+      Tags:
+        - Key: project
+          Value: fiddling
+
+  # ------------------------------------------------------------------ functions
+
+  ApiFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: ApiLogs
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-api"
+      PackageType: Image
+      Code:
+        ImageUri: !Ref ImageUri
+      ImageConfig:
+        EntryPoint: [python, -m, awslambdaric]
+        Command: [app.handlers.api]
+        WorkingDirectory: /srv
+      Architectures: [arm64]
+      MemorySize: 1024
+      Timeout: 30
+      Role: !GetAtt ApiRole.Arn
+      Environment:
+        Variables:
+          HOME: /tmp
+          OMR_BACKEND: aws
+          OMR_TOKEN: !Ref Token
+          OMR_SOURCE_URL: !Ref SourceUrl
+          OMR_TABLE: !Ref Table
+          OMR_BUCKET: !Ref Bucket
+          OMR_WORKER_FUNCTION: !Sub "${AWS::StackName}-worker"
+          OMR_WORK_DIR: /tmp/omr
+          OMR_MAX_PAGES: !Ref MaxPages
+          OMR_MAX_PAGES_PER_DAY: !Ref MaxPagesPerDay
+          OMR_MAX_GB_SECONDS_PER_MONTH: !Ref MaxGbSecondsPerMonth
+          OMR_PAGE_TIMEOUT_SECONDS: !Ref PageTimeout
+          OMR_WORKER_MEMORY_MB: !Ref WorkerMemory
+          OMR_WORKER_TIMEOUT_SECONDS: !Ref WorkerTimeout
+          OMR_WORKERS_PER_JOB: !Ref WorkersPerJob
+          OMR_QUEUE_ROOM_SECONDS: !Ref MaxEventAge
+          OMR_JOB_TTL_SECONDS: !Ref JobTtl
+      Tags:
+        - Key: project
+          Value: fiddling
+
+  WorkerFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: WorkerLogs
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-worker"
+      PackageType: Image
+      Code:
+        ImageUri: !Ref ImageUri
+      ImageConfig:
+        EntryPoint: [python, -m, awslambdaric]
+        Command: [app.handlers.worker]
+        WorkingDirectory: /srv
+      Architectures: [arm64]
+      MemorySize: !Ref WorkerMemory
+      Timeout: !Ref WorkerTimeout
+      Role: !GetAtt WorkerRole.Arn
+      Environment:
+        Variables:
+          HOME: /tmp
+          ORT_DISABLE_TELEMETRY: "1"
+          OMR_BACKEND: aws
+          OMR_TABLE: !Ref Table
+          OMR_BUCKET: !Ref Bucket
+          OMR_WORK_DIR: /tmp/omr
+          OMR_MAX_PAGES: !Ref MaxPages
+          OMR_PAGE_TIMEOUT_SECONDS: !Ref PageTimeout
+          OMR_WORKER_MEMORY_MB: !Ref WorkerMemory
+          OMR_WORKER_TIMEOUT_SECONDS: !Ref WorkerTimeout
+          OMR_JOB_TTL_SECONDS: !Ref JobTtl
+          OMR_CHILD_MAX_MB: !Ref ChildMaxMb
+          OMR_JOBS_PER_PROCESS: !Ref PagesPerProcess
+      Tags:
+        - Key: project
+          Value: fiddling
+
+  # A worker that fails is never run again, and a lane left waiting too long is dropped.
+  # The API reports the job failed once its deadline passes.
+  WorkerInvokeConfig:
+    Type: AWS::Lambda::EventInvokeConfig
+    Properties:
+      FunctionName: !Ref WorkerFunction
+      Qualifier: $LATEST
+      MaximumRetryAttempts: 0
+      MaximumEventAgeInSeconds: !Ref MaxEventAge
+
+  ApiInvokeConfig:
+    Type: AWS::Lambda::EventInvokeConfig
+    Properties:
+      FunctionName: !Ref ApiFunction
+      Qualifier: $LATEST
+      MaximumRetryAttempts: 0
+      MaximumEventAgeInSeconds: 60
+
+  # The function URL is open; the API checks the bearer token itself.
+  ApiUrl:
+    Type: AWS::Lambda::Url
+    Properties:
+      TargetFunctionArn: !GetAtt ApiFunction.Arn
+      AuthType: NONE
+      InvokeMode: BUFFERED
+
+  ApiUrlPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ApiFunction
+      Action: lambda:InvokeFunctionUrl
+      Principal: "*"
+      FunctionUrlAuthType: NONE
+
+  ApiUrlInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ApiFunction
+      Action: lambda:InvokeFunction
+      Principal: "*"
+      InvokedViaFunctionUrl: true
+
+  # ------------------------------------------------------------------ the sweep
+
+  SweepRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub "${AWS::StackName}-sweep"
+      Description: Removes expired jobs and their files, and fails jobs past their deadline.
+      ScheduleExpression: !Sub "rate(${SweepMinutes} minutes)"
+      State: ENABLED
+      Targets:
+        - Id: sweep
+          Arn: !GetAtt ApiFunction.Arn
+          RetryPolicy:
+            MaximumRetryAttempts: 0
+            MaximumEventAgeInSeconds: 60
+
+  SweepPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ApiFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt SweepRule.Arn
+
+  # ------------------------------------------------------------------ the breaker
+
+  BreakerTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "${AWS::StackName}-breaker"
+      Tags:
+        - Key: project
+          Value: fiddling
+
+  BreakerTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref BreakerTopic]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AlarmsPublish
+            Effect: Allow
+            Principal:
+              Service: cloudwatch.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref BreakerTopic
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+
+  BreakerFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: BreakerLogs
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-breaker"
+      Description: Stops the API and the worker by setting their reserved concurrency to 0.
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: index.handler
+      MemorySize: 128
+      Timeout: 30
+      Role: !GetAtt BreakerRole.Arn
+      Environment:
+        Variables:
+          FUNCTIONS: !Sub "${AWS::StackName}-api,${AWS::StackName}-worker"
+          BUCKET: !Ref Bucket
+      Code:
+        ZipFile: |
+          # Trips the breaker: neither function can run until someone re-arms them
+          # (deploy.sh NAME REGION rearm). Throttled function URL requests aren't billed.
+          # With the API stopped the sweep can't run, so this deletes every job's files
+          # itself: nothing is left to outlast the ten minutes the privacy policy promises.
+          import os
+
+          import boto3
+
+
+          def handler(event, context):
+              client = boto3.client("lambda")
+              for name in os.environ["FUNCTIONS"].split(","):
+                  client.put_function_concurrency(FunctionName=name, ReservedConcurrentExecutions=0)
+                  print(f"breaker tripped: {name} is stopped")
+              s3 = boto3.client("s3")
+              removed = 0
+              for page in s3.get_paginator("list_objects_v2").paginate(Bucket=os.environ["BUCKET"], Prefix="jobs/"):
+                  keys = [{"Key": o["Key"]} for o in page.get("Contents", [])]
+                  if keys:
+                      s3.delete_objects(Bucket=os.environ["BUCKET"], Delete={"Objects": keys, "Quiet": True})
+                      removed += len(keys)
+              print(f"breaker removed {removed} job files")
+      Tags:
+        - Key: project
+          Value: fiddling
+
+  # The breaker alone keeps Lambda's two retries: setting concurrency to 0 is safe to
+  # repeat, and a breaker that gave up after one error would be worse than none.
+  BreakerInvokeConfig:
+    Type: AWS::Lambda::EventInvokeConfig
+    Properties:
+      FunctionName: !Ref BreakerFunction
+      Qualifier: $LATEST
+      MaximumRetryAttempts: 2
+      MaximumEventAgeInSeconds: 3600
+
+  BreakerSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref BreakerTopic
+      Protocol: lambda
+      Endpoint: !GetAtt BreakerFunction.Arn
+
+  BreakerPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref BreakerFunction
+      Action: lambda:InvokeFunction
+      Principal: sns.amazonaws.com
+      SourceArn: !Ref BreakerTopic
+
+  ApiFlood:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-api-flood"
+      AlarmDescription: The API is invoked far more than real use explains. Trips the breaker.
+      Namespace: AWS/Lambda
+      MetricName: Invocations
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref ApiFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: !Ref ApiAlarmInvocations
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref BreakerTopic]
+      Tags:
+        - Key: project
+          Value: fiddling
+
+  WorkerFlood:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-worker-flood"
+      AlarmDescription: The worker is invoked far more than real use explains. Trips the breaker.
+      Namespace: AWS/Lambda
+      MetricName: Invocations
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref WorkerFunction
+      Statistic: Sum
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: !Ref WorkerAlarmInvocations
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref BreakerTopic]
+      Tags:
+        - Key: project
+          Value: fiddling
+
+Outputs:
+  FunctionUrl:
+    Value: !GetAtt ApiUrl.FunctionUrl
+  ApiFunction:
+    Value: !Ref ApiFunction
+  WorkerFunction:
+    Value: !Ref WorkerFunction
+  Bucket:
+    Value: !Ref Bucket
+  Table:
+    Value: !Ref Table
