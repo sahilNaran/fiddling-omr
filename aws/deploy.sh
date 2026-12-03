@@ -142,11 +142,17 @@ rearm() {
     aws lambda delete-function-concurrency --function-name "$fn"
   done
   # So a fresh flood trips it again.
-  for alarm in "$name-api-flood" "$name-worker-flood"; do
+  daily=$(aws cloudwatch describe-alarms --alarm-names "$name-api-daily" \
+    --query 'MetricAlarms[0].StateValue' --output text 2>/dev/null || true)
+  for alarm in "$name-api-flood" "$name-api-daily" "$name-worker-flood"; do
     aws cloudwatch set-alarm-state --alarm-name "$alarm" --state-value OK \
       --state-reason "Re-armed by deploy.sh" >/dev/null
   done
   echo "Re-armed: both functions can run again."
+  if [ "$daily" = ALARM ]; then
+    echo "The daily cap had tripped. It counts a whole day, so it trips again until that" >&2
+    echo "day's requests have passed out of its count: check before relying on this." >&2
+  fi
 }
 
 destroy() {

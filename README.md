@@ -147,8 +147,9 @@ Nothing can sit running, and every invocation does one bounded thing. On top of 
    the day's count. A start that would pass 350,000 is refused. When a lane ends it
    swaps its reservation for what it really used, cold start included; a lane that
    dies keeps its whole reservation. So the count never falls below what Lambda bills.
-3. A breaker: an alarm on the API (more than 3,000 invocations in 5 minutes) or the
-   worker (more than 150 in an hour) sets both functions' reserved concurrency to 0.
+3. A breaker: an alarm on the API (more than 3,000 invocations in 5 minutes, or more
+   than 20,000 in a day) or the worker (more than 150 in an hour) sets both functions'
+   reserved concurrency to 0.
    Throttled requests aren't billed. Nothing undoes that but `deploy.sh ... rearm`,
    and the smoke check says plainly when the breaker has tripped.
 4. No retries anywhere that could run work twice: the worker's asynchronous invocations
@@ -164,8 +165,8 @@ month, shared by everything else in the AWS account.
 
 - At rest: storage for the images in ECR, two of about 340 MB compressed sharing most
   of their layers, at $0.10 a GB-month: a few pence a month. Nothing else costs at rest
-  beyond the sweep (below), and the two alarms, which are free within an account's first
-  ten (otherwise $0.10 each a month).
+  beyond the sweep (below), and the three alarms, which are free within an account's
+  first ten (otherwise $0.10 each a month).
 - A page: measured on a staging copy in the same region (2 December 2026, 3,008 MB). A page read in
   a sandbox that's already warm bills about 100 GB-seconds (35 s); ten real and
   photographed pages in one lane billed 1,030 GB-seconds in all. A one-page lane from
@@ -180,7 +181,9 @@ month, shared by everything else in the AWS account.
   times a month, almost always warm and over in a few milliseconds. Nor do they count
   S3 and DynamoDB requests (a few dozen a page, fractions of a cent a hundred pages),
   CloudWatch logs (a few lines a page, kept 14 days), or ECR storage. The breaker
-  bounds the API's share in a flood: it trips at 3,000 invocations in 5 minutes.
+  bounds the API's share: it trips at 3,000 invocations in 5 minutes, which stops a
+  flood, and at 20,000 in a day, which stops a trickle kept just under that. A month at
+  the daily cap is 600,000 requests, inside the free million.
 
 ## Checking it
 

@@ -78,6 +78,10 @@ Parameters:
     Type: Number
     Default: 3000
     Description: The breaker trips if the API is invoked more than this in 5 minutes.
+  ApiDailyInvocations:
+    Type: Number
+    Default: 20000
+    Description: The breaker trips if the API is invoked more than this in a day.
   WorkerAlarmInvocations:
     Type: Number
     Default: 150
@@ -547,6 +551,30 @@ Resources:
       Period: 300
       EvaluationPeriods: 1
       Threshold: !Ref ApiAlarmInvocations
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref BreakerTopic]
+      Tags:
+        - Key: project
+          Value: fiddling
+
+  # The 5-minute alarm stops a burst. This one stops a steady trickle kept just under it,
+  # which the ceilings don't count: a month at this cap stays inside Lambda's free million
+  # requests.
+  ApiDaily:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-api-daily"
+      AlarmDescription: The API is invoked more in a day than real use explains. Trips the breaker.
+      Namespace: AWS/Lambda
+      MetricName: Invocations
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref ApiFunction
+      Statistic: Sum
+      Period: 86400
+      EvaluationPeriods: 1
+      Threshold: !Ref ApiDailyInvocations
       ComparisonOperator: GreaterThanThreshold
       TreatMissingData: notBreaching
       AlarmActions: [!Ref BreakerTopic]
