@@ -18,9 +18,12 @@ Parameters:
   OidcProviderArn:
     Type: String
     Description: The account's existing GitHub OIDC provider.
-  Repository:
+  SubjectPrefix:
     Type: String
-    Default: sahilNaran/fiddling-omr
+    Default: repo:sahilNaran@7221948/fiddling-omr@1465408802
+    Description: >-
+      What GitHub's token calls the repository, owner and repository ids included. Find it with
+      gh api repos/OWNER/REPO/actions/oidc/customization/sub --jq .sub_claim_prefix
 
 Resources:
   Boundary:
@@ -61,7 +64,7 @@ Resources:
             Condition:
               StringEquals:
                 token.actions.githubusercontent.com:aud: sts.amazonaws.com
-                token.actions.githubusercontent.com:sub: !Sub "repo:${Repository}:ref:refs/heads/main"
+                token.actions.githubusercontent.com:sub: !Sub "${SubjectPrefix}:ref:refs/heads/main"
       Policies:
         - PolicyName: deploy
           PolicyDocument:
