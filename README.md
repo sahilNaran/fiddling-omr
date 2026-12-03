@@ -105,7 +105,7 @@ Microsoft usage telemetry by default; the image sets `ORT_DISABLE_TELEMETRY=1`.
 
 ## On AWS
 
-`aws/` holds three CloudFormation templates and one script, which needs only the AWS
+`aws/` holds four CloudFormation templates and one script, which needs only the AWS
 CLI, Docker with buildx, and python3:
 
 ```
@@ -123,6 +123,11 @@ aws/deploy.sh fiddling-reader eu-west-2 destroy
   holds files. A rule calls the API's sweep every 3 minutes.
 - `deploy-role.yaml`: the role GitHub Actions assumes through OIDC, deployed once by
   hand (see its top). Only main in the public repository can assume it.
+- `edge.yaml`: optional, and deployed once by hand in us-east-1 (see its top). A
+  CloudFront distribution in front of the function URL, so the app can call an address
+  of your own that outlives any one deployment. It caches nothing and passes every
+  request on, and its web ACL blocks an IP address that sends more than 600 requests in
+  5 minutes.
 
 Each deploy sets every template parameter to its default in `reader.yaml`, so the
 template is the record of what's live. `READER_PARAMETERS` overrides some for one deploy
@@ -167,6 +172,10 @@ month, shared by everything else in the AWS account.
   of their layers, at $0.10 a GB-month: a few pence a month. Nothing else costs at rest
   beyond the sweep (below), and the three alarms, which are free within an account's
   first ten (otherwise $0.10 each a month).
+- The stable address: the distribution is on CloudFront's flat-rate Free plan, which
+  costs nothing and has no overage charges, and which covers the web ACL it requires.
+  Cancel the plan and both are billed at ordinary rates, the web ACL from about $6 a
+  month.
 - A page: measured on a staging copy in the same region (2 December 2026, 3,008 MB). A page read in
   a sandbox that's already warm bills about 100 GB-seconds (35 s); ten real and
   photographed pages in one lane billed 1,030 GB-seconds in all. A one-page lane from

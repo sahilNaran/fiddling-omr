@@ -1,0 +1,129 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# A stable address for the reader: a CloudFront distribution in front of the function
+# URL, so the reader can move or be rebuilt without the app changing the host it calls.
+# Deployed by hand, in us-east-1 (CloudFront's web ACLs and certificates live only there):
+#
+#   aws cloudformation deploy --region us-east-1 --stack-name fiddling-reader-edge \
+#     --template-file aws/edge.yaml --tags project=fiddling \
+#     --parameter-overrides OriginDomain=EXAMPLE.lambda-url.eu-west-2.on.aws \
+#       DomainName=reader.example.com CertificateArn=arn:aws:acm:us-east-1:ACCOUNT:certificate/ID
+#
+# Leave DomainName and CertificateArn out until the certificate is issued: the
+# distribution then answers on its own cloudfront.net name only.
+#
+# It sits on CloudFront's flat-rate Free plan, which has no overage charges: past its
+# monthly allowance AWS may slow delivery, but never bills. The plan needs a web ACL, and
+# covers its cost. Don't cancel the plan and keep the web ACL: on its own it's billed.
+# Nothing is cached, so every request still reaches the reader and its breaker.
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Fiddling sheet reader, a stable address in front of the function URL
+
+Parameters:
+  OriginDomain:
+    Type: String
+    Description: The function URL's host, without https:// or a trailing slash.
+  DomainName:
+    Type: String
+    Default: ""
+    Description: The address the app calls, such as reader.example.com.
+  CertificateArn:
+    Type: String
+    Default: ""
+    Description: An issued ACM certificate for DomainName, in us-east-1.
+  RequestsPerAddress:
+    Type: Number
+    Default: 600
+    Description: The web ACL blocks an IP address that sends more than this in 5 minutes.
+
+Conditions:
+  HasDomain: !And
+    - !Not [!Equals [!Ref DomainName, ""]]
+    - !Not [!Equals [!Ref CertificateArn, ""]]
+
+Resources:
+  WebAcl:
+    Type: AWS::WAFv2::WebACL
+    Properties:
+      Name: !Ref AWS::StackName
+      Description: Blocks an address that floods the sheet reader.
+      Scope: CLOUDFRONT
+      DefaultAction:
+        Allow: {}
+      VisibilityConfig:
+        SampledRequestsEnabled: false
+        CloudWatchMetricsEnabled: true
+        MetricName: !Ref AWS::StackName
+      Rules:
+        # A scan is a few dozen requests over a minute, so real use is nowhere near this.
+        - Name: flood
+          Priority: 0
+          Action:
+            Block: {}
+          Statement:
+            RateBasedStatement:
+              Limit: !Ref RequestsPerAddress
+              EvaluationWindowSec: 300
+              AggregateKeyType: IP
+          VisibilityConfig:
+            SampledRequestsEnabled: false
+            CloudWatchMetricsEnabled: true
+            MetricName: !Sub "${AWS::StackName}-flood"
+      Tags:
+        - Key: project
+          Value: fiddling
+
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: !Ref AWS::StackName
+        HttpVersion: http2and3
+        IPV6Enabled: true
+        Aliases: !If [HasDomain, [!Ref DomainName], !Ref AWS::NoValue]
+        ViewerCertificate: !If
+          - HasDomain
+          - AcmCertificateArn: !Ref CertificateArn
+            SslSupportMethod: sni-only
+            MinimumProtocolVersion: TLSv1.2_2021
+          - CloudFrontDefaultCertificate: true
+        WebACLId: !GetAtt WebAcl.Arn
+        Origins:
+          - Id: reader
+            DomainName: !Ref OriginDomain
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols: [TLSv1.2]
+              OriginReadTimeout: 30
+        DefaultCacheBehavior:
+          TargetOriginId: reader
+          ViewerProtocolPolicy: https-only
+          AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+          CachedMethods: [GET, HEAD]
+          Compress: true
+          # AWS's managed policies: cache nothing, and pass every header on to the reader
+          # (the bearer token among them) except Host, which a function URL must own.
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+          OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+      Tags:
+        - Key: project
+          Value: fiddling
+
+  Plan:
+    Type: AWS::PricingPlanManager::Subscription
+    Properties:
+      PlanFamily: CloudFront
+      PlanTier: FREE
+      UsageLevel: DEFAULT
+      ResourceArns:
+        - !Sub "arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${Distribution}"
+        - !GetAtt WebAcl.Arn
+
+Outputs:
+  DistributionDomain:
+    Description: Point a CNAME for DomainName at this.
+    Value: !GetAtt Distribution.DomainName
+  DistributionId:
+    Value: !Ref Distribution
+  PlanStatus:
+    Value: !GetAtt Plan.Status
